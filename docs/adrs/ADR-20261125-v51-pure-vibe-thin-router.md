@@ -1,25 +1,26 @@
 ---
 adr_id: "ADR-20261125-V51-PURE-VIBE-THIN-ROUTER"
-status: PROPOSED
+status: ACCEPTED
 date: "2026-11-25"
+accepted_on: "2026-11-27"
 owner: "项目维护者"
 supersedes: "ADR-20261116-BMAD-V5-IN-CONTEXT-PUSH"
 supersedes_scope: "在设计上替代 ADR-20261116 中已过时的‘客户端严禁携带 tools 字段 / text_xml_bridge’、‘向业务仓库注入 .cline/rules/active-context.md’、‘清单中枚举具体工具名’及‘锁文件置于 ~/.cline/’条款；不追改 ADR-20261116 历史 ACCEPTED 记录"
-task_file: "specs/tasks/TU-20261119-v5-distill-governance.md"
+task_file: "specs/tasks/archive/20261127T0448Z-TU-20261119-V5-DISTILL-GOVERNANCE-inst-20261119-v5-distill-governance-01/TU-20261119-v5-distill-governance.md"
 analysis_file: "docs/analysis/ANALYSIS-20261119-aurora2api-tool-loop-compiler.md"
 scenario: structural
 impact_tier: M
-runtime_verified: false
-session_id: "5b7d8929-8847-4221-afcb-69890d9cc80c"
-authorization: "2026-11-25 用户指令：'/ana-solo 补建'（批准保存 PROPOSED ADR 并绑定至当前 Task Unit，不自动转正、不更新事实基线）"
+runtime_verified: "verified (gateway: aurora2api HTTP 200 finish_reason=tool_calls on bmad-v5-router.md; host: Cline Act gpt-6.1-sol session 1795752584364_4wlht 22,032-char lossless chunked write KCP-07 PASS with 99.16% verbatim fidelity, 45/45 IDs + 8/8 S4 subsections, 0 sentinels, 0 terminal calls; local XDG deploy HEALTHY)"
+session_id: "a6bb27ea-dd64-4ebc-91e5-2492664026a4"
+authorization: "2026-11-27 用户指令：'/bmad-solo 1,2,3'（批准完成抗中途停机加固、全量 KCP-01..07 实测收口、本机受管部署、ADR 转正、事实基线登记、TU 归档与定向 Git 提交）"
 ---
 
 # ADR-20261125：BMAD-Solo V5.1 纯 Vibe 薄路由、零工具协议干预与独立受管生命周期
 
-- **状态**：`PROPOSED`（待独立审查 SR 验收及另行转正授权）
-- **日期**：2026-11-25
+- **状态**：`ACCEPTED`（2026-11-27 全部必需门禁 `KCP-01`–`KCP-07` 通过、跨宿主独立审计完成并获用户 `/bmad-solo 1,2,3` 正式转正）
+- **日期**：2026-11-25（2026-11-27 转正）
 - **决策所有者**：项目维护者
-- **关联任务契约**：[TU-20261119-v5-distill-governance.md](../../specs/tasks/TU-20261119-v5-distill-governance.md)
+- **关联任务契约（已归档）**：[TU-20261119-v5-distill-governance.md](../../specs/tasks/archive/20261127T0448Z-TU-20261119-V5-DISTILL-GOVERNANCE-inst-20261119-v5-distill-governance-01/TU-20261119-v5-distill-governance.md)
 - **前置分析依据**：[ANALYSIS-20261119-aurora2api-tool-loop-compiler.md](../analysis/ANALYSIS-20261119-aurora2api-tool-loop-compiler.md) 及 2026-11-25 跨仓库只读取证与 DM/DR 裁决
 - **替代关系**：仅在设计上替代 [ADR-20261116-bmad-v5-in-context-push-architecture.md](ADR-20261116-bmad-v5-in-context-push-architecture.md) 的旧通信协议、工具名枚举与工作区规则注入条款；不修改历史记录，不涉及 [ADR-20261028](ADR-20261028-adaptive-backpressure-and-lossless-distillation.md) 的自适应背压原则。
 
@@ -72,6 +73,13 @@ authorization: "2026-11-25 用户指令：'/ana-solo 补建'（批准保存 PROP
 - **`--uninstall`**：严格基于 `manifest.json` 校验正文 SHA-256 后精确移除受管资产与空目录；用户手工修改过的文件拒绝静默删除（除非显式 `--force`）；零触碰第三方规则、业务仓库文件与 `~/.gemini/`。
 - **`--doctor [--workspace <path>]`**：输出确定裁决及退出码——`HEALTHY (0)`、`DEGRADED (0)`、`UNINSTALLED (0)`、`BROKEN (1)`、`CONFLICT (2)`；将 Cline UI 的 `disabled: true` YAML frontmatter 开关与规则正文 SHA-256 分离校验，避免切换 UI 开关误报篡改；同时扫描全局与目标工作区的 `.clinerules`、`.cline/rules/`、`.cline/skills/` 冲突与 `~/.gemini/` 泄露。
 
+### 决策五（2026-11-26 增补）：读写对称无损分片落盘与 Spec-Driven PBT 极简协议
+为应对客户端单次编辑入参上限（如 Cline `editor` 6,000 字符入参墙诱发删减契约）及大载荷同轮连发漏闭合标签风险，同时在暂不引入 DST 的前提下提前吸收 Spec-Driven PBT 核心机制，在保持 `bmad-v5-router.md` 零改动（$\le 600$ tokens）及纯 Vibe 零工具名红线的前提下，仅在冷加载技能 `ana-solo.md` 与 `bmad-solo.md` 中增量植入以下协议（已吸纳 2026-11-26 独立红军 P1/P2 全部修订）：
+1. **读写对称递归分片与哨兵锚定**：中小文档单文件一次写完；超长文档或遇单次写入长度拒绝时，按宿主单次完整写入操作的全部入参（含旧文本与新文本）留足余量分块，严禁把固定字符数作为跨宿主安全保证，上限未知或遭拒时继续拆小。超长验证清单与超长单节均支持按唯一编号递归二级拆分；全文件哨兵必须唯一，替换前确认唯一命中并核对前后相邻标题锚点，替换后立即局部回读，不符即停；严禁同回合连发多条大文件写入，严禁改用终端重定向或临时脚本拼文件。
+2. **写前冻结编号义务 + 写后逐 ID 语义对账**：写前登记全部编号义务（`INV`/`AC`/`KCP`/排除项），写后逐项核对 ID、条件、排除项与验证方法；任何合并须列出源 ID 映射与覆盖依据，无法对账标记 `PARTIAL/UNKNOWN`，严禁通过删减不变量、模糊合并或清空验证清单凑长度。
+3. **统一触发谓词的 Spec-Driven PBT 与 3 步 Triage 上限**：Plan 与 Act 统一仅对“涉及状态流转、协议解析、并发权限或核心算法且含 `[SPEC-LOCKED]` 的 M/L 级任务”启用逻辑内嵌不变量账本（不强建独立 `output/invariants.md`）与渐进式 PBT 梯度（确定性边界/全切分表驱动与有界状态序列 → 语言原生 fuzz → 项目已有库 → 显式获准且核验兼容的跨语言引擎，禁隐式装依赖）；S 级缺陷与运维豁免重型 PBT（仍保留最小充分回归或差异/语法检查）。棕地无正式 PRD/RFC 时允许用户明确确认的行为目标/兼容边界作为 `[SPEC-LOCKED]` 来源，其余未确认性质标 `[HYPOTHESIS]`/`[UNKNOWN]` 先裁决。PBT 失败按 ① 复现 → ② 合法输入域与独立规范依据（`Legitimacy`）→ ③ 真实影响（`Impact`）分诊；同一根因最多允许 **1 次** 生成域修订，再争议或再收窄立即暂停退回 Plan/用户裁决。
+4. **职责优先级与作用域收敛**：显式声明“分片不扩大授权；Plan 禁代码/终端；Act 的 Doc-Only 写完即停；未经用户明确授权严禁顺带修改 `_active.md`、`v5-context-manifest.yaml` 或生产代码（用户显式指定刷新范围时按指定范围执行）”。`kcp_verification.checks` 与未闭合 `PENDING_SECTION` 拦截仅作用于活动 TU 或明确采用该契约的任务，避免普通仓库示例误阻塞。
+
 ---
 
 ## 3. 被否候选与 DM 理由
@@ -103,5 +111,33 @@ authorization: "2026-11-25 用户指令：'/ana-solo 补建'（批准保存 PROP
 
 ## 5. 转正条件与证据边界
 
-- 本 ADR 当前保持 **`PROPOSED`**；具体验证命令、退出码与隔离测试回执由绑定的 [TU-20261119-v5-distill-governance.md](../../specs/tasks/TU-20261119-v5-distill-governance.md) 承载，不在此处镜像执行流水。
-- 仅当全部必需验证门禁（`KCP-01` ~ `KCP-05`）通过、取得独立审查（SR）接受结论并获得用户明确转正授权后，方可更新为 `ACCEPTED`；事实基线 `docs/project-context.md` 另获授权后登记。
+- 本 ADR 已于 **2026-11-27** 正式转正为 **`ACCEPTED`**；全部必需验证门禁（`KCP-01`–`KCP-07`）真实命令与回执归档于绑定任务契约 [TU-20261119-v5-distill-governance.md](../../specs/tasks/archive/20261127T0448Z-TU-20261119-V5-DISTILL-GOVERNANCE-inst-20261119-v5-distill-governance-01/TU-20261119-v5-distill-governance.md)，稳定事实已同步登记于 [project-context.md](../project-context.md)。
+- **实测补强沉淀**：`KCP-07` 真实 Cline 运行中发现“尚有未闭合哨兵时仅输出进度播报而不调工具会被宿主判为提前 `COMPLETED`”，已在 `bmad-solo.md` 中固化“禁中途纯正文停机与防过度切碎”条款并通过 63/63 正向、22 反向、18 项单测与 `HEALTHY(0)` 宿主重装复验。
+
+## 6. 2026-11-26 增量整改独立红军审查
+
+- **审查对象锚点**：分支 `feat/v5-in-context-push`，前置基线 `bbbbaf4`（历史快照 39/39 正向断言）→ `70cecbf`（Act Doc-Only Save）→ **被审提交 `2e3ee4d`**（三遍写入法与 Spec-Driven PBT 初版；该提交本地回执记录正向 46/46、反向 19 项 0 违规、18 项单测通过，未在红军回合重跑）。
+- **裁决**：`APPROVE_WITH_AMENDMENTS`。整改方向可保留并已收敛至上方决策五，但“无损落盘”尚未由静态断言或真实宿主运行证据证明；本节为审查记录，不改变本 ADR 的 `PROPOSED` 状态与 `runtime_verified: false`。
+- **证据边界**：事故描述及既有测试/体检结果来自用户提供的背景，未在红军审查回合重跑。源码检查确认新增正向规则进入技能正文，现有删正文变异测试验证的是正则匹配片段存在性；它不验证义务数量、ID、语义映射或写后保真。真实 Cline 长文写入仍为 `[UNKNOWN]`。
+- **P0**：本次静态审查未确认必须回滚的 P0；但在真实写入验收通过前，不得宣称宿主运行时已实现无损写入。
+- **P1（验收前须处理，全部纳入绑定 TU 阶段 5）**：
+  1. 超长清单或单节没有二级拆分续写规则；清单本身超限时，“骨架写入完整清单”与单次载荷限制冲突。
+  2. 哨兵没有唯一命中、相邻标题锚定和逐段回读要求；清零哨兵不代表替换正确。
+  3. 缺少源义务逐 ID 对账，故 AC/KCP 可被模糊合并而仍通过现有存在性断言。
+  4. 棕地任务缺少非源码规范来源不足时的裁决路径；不能将代码现状升格为规范，也不能把无 PRD/RFC 等同于停止所有分析。
+  5. 生成器合法域修订无次数上限；反复过滤可能逃避两次同根因熔断，且可能洗白真实缺陷；排除输入须有独立于当前实现的规范依据。
+  6. `ana-solo` 与 `bmad-solo` 的 PBT 触发范围不完全一致；须统一触发条件及 S 级/运维豁免边界与最低验证要求。
+  7. 增量没有同步到绑定 TU/ADR 的验收契约及 `specs/governance/v5-context-manifest.yaml` 职责描述；约 3,500–4,000 字符门槛亦未说明整次操作载荷计量，不能作为跨宿主安全保证。
+- **P2（一并纳入绑定 TU 阶段 5）**：反向静态禁词只覆盖已枚举集合，尚未覆盖 `editor`、`str_replace`、`edit_file` 等负向样例；BMAD 专用字段和未闭合哨兵检查须限定于活动 TU 或明确采用该契约的任务（防止普通文档示例误阻塞）；拆短长复句并明确不扩大授权，尤其不得覆盖 Plan 禁止代码/终端、Act Doc-Only 写完即停，同时消除“显式授权刷新 `_active.md` / `manifest`”时的规则自相矛盾。
+- **最小修订方向**：超长清单/单节按唯一编号递归分段；每次只替换唯一哨兵，替换前核对唯一命中及相邻锚点、替换后立即局部回读；写前冻结编号义务，写后逐项核对 ID、条件、排除项和验证方法，合并须记录映射与依据，无法对账标 `PARTIAL/UNKNOWN`；同一根因最多一次生成域修订，排除输入须具独立规范依据，仍有争议即暂停并退回 Plan/用户裁决。用户明确确认的行为目标可作规范来源，未确认性质保持 `[HYPOTHESIS]`/`[UNKNOWN]`。写入块按宿主整次操作的全部输入留余量，上限未知或遭拒时继续拆小，不承诺固定通用字符阈值。
+- **转正前运行验收**：由绑定 TU（`CRIT-08` / `KCP-07`）记录一个真实 Cline 长 TU 落盘用例（交由 Pi / 独立审查复核）：在隔离测试工作区中落盘含超限单节、约 20 项 KCP 及稳定 ID 的长 TU，**严禁使用终端或临时脚本补写**；留存写前真值与分段回执；写后确认哨兵全部且唯一消费，逐 ID 对账无遗漏/无授权模糊合并，YAML 可解析且检查项完整，并由独立审查者对照源文。权限阻止或未运行记为 `BLOCKED/UNKNOWN`；静态测试、文件存在或模型自述不替代此验收。
+
+## 7. 2026-11-27 Cline 独立收敛评审与复核收口
+
+- **评审来源**：Cline Plan 模式只读收敛评审会话 `1795746058434_63typ`（模型 `claude-opus-5.5`，全只读无副作用），并经本仓库本地 Git 与宿主指纹交叉复核；本节不改变本 ADR 的 `PROPOSED` 状态与 `runtime_verified: false`。
+- **范围与契约收口裁决**：
+  1. **Plan 写入路径最终收敛（U4）**：正式锁定 **路径 1（Plan 诚实降级输出正文 + 新开 Act 会话 `Doc-Only Save` 无损分片落盘）** 作为本 ADR 与绑定 TU 的唯一闭环基线；Cline Plan 是否放行 MCP（路径 2）与扩展自定义 Markdown 权限（路径 3）正式移出本 ADR 转正阻塞项，列为后续独立调研。
+  2. **P1-6 谓词对称与 P1-3 断言微调（U5.1）**：补齐 `ana-solo.md` PBT 触发句对 `[SPEC-LOCKED]` 的显式呼应（与 `bmad-solo.md` 及 `v5-context-manifest.yaml` 完全对齐，消除跨段推理），并强化 `PER_ID_RECONCILIATION` 正向正则对“任何合并须”条件关系的锚定；不改动五大核心架构决策与 `bmad-v5-router.md`。
+  3. **`KCP-05` 网关探针复用边界（U3）**：已复核 `dist/v5/bmad-v5-router.md` 相对基线 `bbbbaf4` 与 `2e3ee4d` 均为 0 改动；网关在线时优先补跑 1 次限时只读探针获取原始回执，网关离线时仅在原始回执可复核或用户明确接受基线摘要及覆盖边界时方可引用，否则保持 `BLOCKED/UNKNOWN`。
+  4. **`KCP-07` 运行验收协议固化（U2）**：采用 **Plan 审阅冻结真值源 → 新开 Act 会话 `Doc-Only Save`** 真实端到端路径，于隔离目录 `/tmp/kcp-07-cline/<run-id>/` 使用约 15,000 Unicode 字符（含约 7,000 字符超限单节与冻结 ID `INV-01..08` / `AC-01..08` / `KCP-01..20` / `EX-01..09`）的 Golden Fixture 实测；防终端绕过以 Cline 本地会话日志（`~/.cline/data/sessions/<session_id>/<session_id>.messages.json`）+ 测试目录前后快照作为客观行为证据（明确披露不构成 OS 级防篡改密码学证明）；未解决超限错误或删减回退判 `FAIL`，单次触限后立即合规拆小且 100% 无损完成须单列记录为受控自适应重试。
+  5. **宿主部署授权透明边界（U1）**：本地核验确认 `~/.local/share/bmad-solo/v5/manifest.json`（`installed_at: 2026-11-26T04:33:30Z`）三文件正文 SHA-256 与实际安装文件及 `dist/v5/` 一致，但因 TU 记录 `real_host_install_allowed: false`，不得改写历史冒充事前授权，须由用户在“显式记录事后追认（且 P1-6 微调编译后经二次确认重部署）”与“先回滚再按门禁重部署”之间拍板。

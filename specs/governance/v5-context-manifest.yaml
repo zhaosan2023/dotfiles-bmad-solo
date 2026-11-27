@@ -15,7 +15,7 @@ sources:
   - id: v5_skill_ana_solo
     authority: required
     type: managed_skill_readonly
-    description: "Plan 阶段方法论：三遍阅读、证据分层、DM/DR 与文档治理结晶（不碰代码）"
+    description: "Plan 阶段方法论：三遍阅读、证据分层、DM/DR、逻辑内嵌 Spec-Driven PBT 不变量账本、读写对称递归分片无损落盘与逐 ID 语义对账（不碰代码与终端）"
     distribution: "managed_file"
     target_path: "~/.local/share/bmad-solo/v5/skills/ana-solo.md"
     mode: "0444" # 宿主非自动发现目录，只读防误改
@@ -23,7 +23,7 @@ sources:
   - id: v5_skill_bmad_solo
     authority: required
     type: managed_skill_readonly
-    description: "Act 阶段方法论：获准工程实施、五条不变量、场景背压与真实回执"
+    description: "Act 阶段方法论：获准工程实施、Doc-Only 直通落盘、递归分片无损写入与逐 ID 对账、五条不变量、统一触发谓词的渐进式 PBT/3 步 Triage（1 次生成域修订上限）与真实回执"
     distribution: "managed_file"
     target_path: "~/.local/share/bmad-solo/v5/skills/bmad-solo.md"
     mode: "0444"
@@ -83,6 +83,8 @@ flows:
       - "docs/adrs/ADR-YYYYMMDD-<topic>.md"
       - "specs/tasks/TU-<task_id>.md"
     on_host_write_unavailable: "DELIVER_FULL_TEXT_IN_SESSION_HONESTLY"
+    lossless_write_policy: "recursive_subsplit_unique_sentinel_per_id_reconciliation"
+    pbt_trigger_scope: "ml_state_protocol_concurrency_algorithm_with_spec_locked"
     exit_gate:
       require_user_approval: true
 
@@ -92,8 +94,11 @@ flows:
     may_write_code: true
     may_run_terminal: true
     preflight_scope: "only_when_specs_tasks_active_exists"
+    lossless_write_policy: "recursive_subsplit_unique_sentinel_per_id_reconciliation"
+    pbt_trigger_scope: "ml_state_protocol_concurrency_algorithm_with_spec_locked"
     backpressure_policy:
       max_consecutive_same_root_failures: 2
+      max_pbt_generator_revisions_per_root_cause: 1
       verification_type_routing:
         code_tasks: "require_real_non_interactive_receipt"
         doc_governance_tasks: "require_diff_cleanliness_and_schema_pass"
