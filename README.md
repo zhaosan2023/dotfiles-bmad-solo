@@ -3,17 +3,17 @@
 [![Version](https://img.shields.io/badge/version-v4.3-blue.svg)](bmad-suite-v4/VERSION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-面向 AI 编程助手（Antigravity / Gemini / Claude）的人-AI 值守 V4 工程套件。本仓库只维护和分发 V4，不承载无人值守 V5 开发或运行。
+面向 AI 编程助手（Antigravity / Gemini / Claude）的人-AI 值守 V4 工程套件。当前 `feat/v5-in-context-push` 分支同时承载面向 Cline 等非原生 Agent 的 BMAD-Solo V5.1/V5.2 `in-context-push` 全局薄路由与独立 XDG 受管生命周期，与 `main` 分支的 V4 分发并行。
 
 ---
 
-## 唯一版本：V4
+## V4 分发
 
-唯一来源为 [V4 套件](bmad-suite-v4/)，发布版本由 [VERSION](bmad-suite-v4/VERSION)声明。新发布统一使用 v4.3、v4.4 等两段版本；主身份仍为 V4，提交标识用于来源追溯，不增加补丁版本管理。历史标签与回执不改写，本地声明版本不等于远端已发布。
+V4 分发的唯一来源为 [V4 套件](bmad-suite-v4/)，发布版本由 [VERSION](bmad-suite-v4/VERSION)声明。新发布统一使用 v4.3、v4.4 等两段版本；主身份仍为 V4，提交标识用于来源追溯，不增加补丁版本管理。历史标签与回执不改写，本地声明版本不等于远端已发布。
 
 安装和分发无需选择主版本；兼容已有 V4 参数，其他版本拒绝。已有部署必须通过所有权、摘要和 V4 身份核验，未知、退役或被修改的资产阻塞，显式 V4 参数也不能绕过保护。
 
-V5 已按维护者确认独立迁至 solo-engine，本仓库退役其源码与专属测试，不提供 V5 激活或自动迁移。[V5 冻结计划](specs/tasks/archive/20261102T120208Z-document-closeout/legacy-plans/plan-20261021-BMAD-ANTI-BUREAUCRACY-20261012-01-frozen.md)及历史 ADR、回执保留，不代表 V5 开发完成；历史源码路径仅供追溯。
+[V5 冻结计划](specs/tasks/archive/20261102T120208Z-document-closeout/legacy-plans/plan-20261021-BMAD-ANTI-BUREAUCRACY-20261012-01-frozen.md)及历史 ADR、回执仅作历史记录；它们不改变当前分支承载 V5.1/V5.2 `in-context-push` 全局薄路由与独立 XDG 受管生命周期的定位。
 
 ---
 

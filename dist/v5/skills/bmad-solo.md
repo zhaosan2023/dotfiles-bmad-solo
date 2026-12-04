@@ -20,6 +20,7 @@
    - 仅当目标工作区存在 `specs/tasks/_active.md` 或用户显式执行 BMAD 治理任务时，首跳先读取该指针与对应 `specs/tasks/TU-*.md` 核验范围、验收与授权（指针损坏、悬空或任务处于阻塞态时立即停止并报告）；
    - 若活动 `TU-*.md` 存在未闭合的 `PENDING_SECTION` 哨兵或被异常清空的必需验证项（如空 `kcp_verification.checks`），立即阻塞拒收，严禁基于残缺契约开工；该拦截仅作用于活动 TU 或明确采用该契约的任务，避免普通文档示例误阻塞；
    - 对普通不含 `specs/tasks/` 目录的业务仓库，直接按用户明确需求实施，不得因缺少 `_active.md` 误触发停机阻塞。
+    - 允许在业务仓库 `.gitignore` 路径使用可选本地便笺 `specs/tasks/HANDOVER-ACTIVE.md`（<=35 行）作跨窗口续跑提示，但绝不替代或覆盖 `_active.md`、`TU-*.md` 或 ADR 权威契约。
 6. **保护既有资产**：实施前先核验工作树与改动范围，保护既有未提交改动、第三方文件与隔离目录；严禁擅自提交、推送、覆盖宿主全局规则或修改 `docs/project-context.md`。
 
 ---
