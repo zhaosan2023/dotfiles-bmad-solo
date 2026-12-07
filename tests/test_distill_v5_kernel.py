@@ -135,6 +135,24 @@ class TestDistillV5Kernel(unittest.TestCase):
                 written = (out_dir / rel).read_text(encoding="utf-8")
                 self.assertEqual(written, self.artifacts[key])
 
+    def test_committed_dist_v5_matches_compiler_output(self):
+        """核验仓库内 V5 产物与编译器输出逐字节一致，且编译结果确定。"""
+        first = generate_all_artifacts()
+        second = generate_all_artifacts()
+        self.assertEqual(first, second, "连续两次编译 V5 产物的结果不一致")
+
+        repo_root = Path(__file__).resolve().parents[1]
+        dist_dir = repo_root / "dist" / "v5"
+
+        for key, rel in ARTIFACT_RELATIVE_PATHS.items():
+            path = dist_dir / rel
+            self.assertTrue(path.is_file(), f"仓库内缺少编译产物：{path}")
+            self.assertEqual(
+                path.read_bytes(),
+                first[key].encode("utf-8"),
+                f"仓库产物与编译器输出不一致：{path}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
