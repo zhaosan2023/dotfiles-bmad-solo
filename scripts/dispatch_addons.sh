@@ -31,6 +31,8 @@ OPTIONAL_CORE_SOURCES = {
     "phase2_cascade.py": f"{CORE_DIR_REL}/phase2_cascade.py",
 }
 RALPHLOOP_DIR = "veryfd-ralphloop-multicodedebug"
+ONLINE_REVIEW_GEMINI_REL = ".gemini/config/skills/multi-model-adversarial-review/SKILL.md"
+INCLUDE_ONLINE_REVIEW = False
 
 HOST_SKILLS = {
     "cline": (
@@ -60,6 +62,7 @@ ALL_MANAGED_PATHS = (
     + OPTIONAL_CORE_PATHS
     + tuple(target for _, target in HOST_SKILLS.values())
     + tuple(target for _, target in RALPHLOOP_SKILLS.values())
+    + (ONLINE_REVIEW_GEMINI_REL,)
 )
 KNOWN_HOSTS = frozenset(HOST_SKILLS)
 HASH_RE = re.compile(r"[0-9a-f]{64}")
@@ -244,6 +247,8 @@ def expected_files_for_hosts(
     required.update(HOST_SKILLS[host][1] for host in installed_hosts)
     allowed = required | set(OPTIONAL_CORE_PATHS)
     allowed.update(RALPHLOOP_SKILLS[host][1] for host in installed_hosts)
+    if "gemini" in installed_hosts:
+        allowed.add(ONLINE_REVIEW_GEMINI_REL)
     return required, allowed
 
 
@@ -343,6 +348,14 @@ def deploy(home: Path, source_dir: Path, selected_hosts: set[str], force: bool) 
         sibling_root = source_dir.parent
         if optional_source_exists(sibling_root, sibling_source):
             payloads[target_relative] = read_source_file(sibling_root, sibling_source)
+
+    if INCLUDE_ONLINE_REVIEW and "gemini" in selected_hosts:
+        sibling_root = source_dir.parent
+        sibling_source = "multi-model-adversarial-review/hosts/gemini/SKILL.md"
+        if optional_source_exists(sibling_root, sibling_source):
+            payloads[ONLINE_REVIEW_GEMINI_REL] = read_source_file(
+                sibling_root, sibling_source
+            )
 
     for relative in payloads:
         state, digest, detail = target_state(home, relative)
@@ -545,6 +558,10 @@ def uninstall(home: Path, selected_hosts: set[str], force: bool) -> int:
             relative: digest
             for relative, digest in files.items()
             if relative not in {HOST_SKILLS[host][1] for host in hosts_to_remove}
+            and not (
+                "gemini" in hosts_to_remove
+                and relative == ONLINE_REVIEW_GEMINI_REL
+            )
         }
         atomic_write(
             home,
@@ -559,6 +576,10 @@ def uninstall(home: Path, selected_hosts: set[str], force: bool) -> int:
         skill_target = HOST_SKILLS[host][1]
         skill_directory = str(PurePosixPath(skill_target).parent)
         remove_if_empty_directory(home, skill_directory)
+        if host == "gemini":
+            remove_if_empty_directory(
+                home, str(PurePosixPath(ONLINE_REVIEW_GEMINI_REL).parent)
+            )
     if not remaining_hosts:
         remove_if_empty_directory(home, CORE_DIR_REL)
 
@@ -590,6 +611,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="addon source directory",
     )
     parser.add_argument(
+        "--include-online-review",
+        action="store_true",
+        help="deploy the optional Gemini multi-model adversarial review skill",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="allow replacing or removing modified files",
@@ -598,8 +624,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    global INCLUDE_ONLINE_REVIEW
     parser = build_parser()
     args = parser.parse_args()
+    INCLUDE_ONLINE_REVIEW = args.include_online_review
     try:
         selected_hosts = parse_hosts(args.host)
         home = Path(args.home_dir).expanduser().resolve()
