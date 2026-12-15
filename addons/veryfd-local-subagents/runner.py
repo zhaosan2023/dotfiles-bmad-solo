@@ -1275,6 +1275,13 @@ def build_parser():
     review.add_argument("--scenario")
     review.add_argument("--models")
 
+    inspect = subparsers.add_parser("inspect")
+    _add_common_options(inspect)
+    inspect.add_argument("--input", required=True)
+    inspect.add_argument("--artifact-dir", required=True)
+    inspect.add_argument("--model")
+    inspect.add_argument("--scenario")
+
     models = subparsers.add_parser("models")
     _add_common_options(models)
     models.add_argument("--json", action="store_true")
@@ -1327,6 +1334,93 @@ def run_doctor(args, config):
     return report
 
 
+def run_inspect(args, config):
+    import json
+    from pathlib import Path
+
+    model = _select_coder_model(config, getattr(args, "model", None))
+    available_models, _ = fetch_models(
+        config["endpoint"],
+        config,
+        control_plane_url=getattr(args, "control_plane_url", None),
+    )
+    _require_models([model], available_models)
+
+    try:
+        input_limit = int(config["max_input_bytes"])
+        if input_limit < 0:
+            fail("CONFIG_ERROR", "max_input_bytes must not be negative")
+        with open(args.input, "rb") as source:
+            input_bytes = source.read(input_limit + 1)
+    except (KeyError, TypeError, ValueError) as exc:
+        fail("CONFIG_ERROR", "invalid max_input_bytes: " + str(exc))
+    except OSError as exc:
+        fail("INPUT_ERROR", "could not read input: " + str(exc))
+    if len(input_bytes) > input_limit:
+        fail("INPUT_TOO_LARGE", "input exceeds max_input_bytes")
+    try:
+        input_text = input_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        fail("INPUT_ERROR", "input must be UTF-8: " + str(exc))
+
+    directory = Path(args.artifact_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "command": "inspect",
+        "model": model,
+        "scenario": getattr(args, "scenario", None),
+        "read_only": True,
+        "input_bytes": len(input_bytes),
+    }
+    (directory / "meta.json").write_text(
+        json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (directory / "input.txt").write_bytes(input_bytes)
+
+    system_prompt = (
+        "Perform a read-only audit and diagnostic analysis of the supplied input. "
+        "Do not produce a patch, diff, or other patch output. Do not claim that "
+        "tests or commands were run, files were changed, or verification occurred. "
+        "Ground findings only in the supplied input and clearly identify unknowns."
+    )
+    completion = call_chat_completion(
+        config["endpoint"],
+        config,
+        model,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": input_text},
+        ],
+        control_plane_url=getattr(args, "control_plane_url", None),
+    )
+    if isinstance(completion, dict):
+        inspect_text = completion.get("content")
+        if inspect_text is None:
+            choices = completion.get("choices") or []
+            if choices:
+                inspect_text = (choices[0].get("message") or {}).get("content")
+    else:
+        inspect_text = completion
+    if not isinstance(inspect_text, str):
+        fail("MODEL_ERROR", "model returned no inspection text")
+
+    (directory / "inspect.txt").write_text(inspect_text, encoding="utf-8")
+    summary = {
+        "status": "SUCCESS",
+        "command": "inspect",
+        "model": model,
+        "artifact_dir": redact(str(directory)),
+        "inspect_artifact": "inspect.txt",
+        "read_only": True,
+        "main_worktree_modified": False,
+        "tests_executed": False,
+    }
+    (directory / "summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1356,6 +1450,14 @@ def main(argv=None):
                     sys.stdout.write(redact(model_id) + "\n")
                 sys.stdout.flush()
             return 0
+        if args.command == "inspect":
+            if args.scenario is not None and not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.scenario
+            ):
+                fail("ARGUMENT_ERROR", "scenario must be 1 to 64 letters, digits, '_' or '-'")
+            summary = run_inspect(args, config)
+            _print_json(summary)
+            return 0
         if args.command == "review":
             if args.scenario is not None and not re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.scenario
@@ -1375,7 +1477,7 @@ def main(argv=None):
         fail("ARGUMENT_ERROR", "unsupported command")
     except RunnerError as exc:
         message = redact(exc.message)
-        if getattr(args, "command", None) == "review":
+        if getattr(args, "command", None) in ("review", "inspect"):
             _print_json({"status": exc.code, "error": message})
         elif getattr(args, "command", None) in ("patch", "repair"):
             _print_json({"status": exc.code, "error": message})
@@ -1384,7 +1486,7 @@ def main(argv=None):
         return 2
     except Exception as exc:
         message = redact("unexpected error: " + str(exc))
-        if getattr(args, "command", None) in ("review", "patch", "repair"):
+        if getattr(args, "command", None) in ("review", "inspect", "patch", "repair"):
             _print_json({"status": "INTERNAL_ERROR", "error": message})
         sys.stderr.write(message + "\n")
         sys.stderr.flush()

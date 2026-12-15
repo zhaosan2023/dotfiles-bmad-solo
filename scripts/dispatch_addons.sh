@@ -25,6 +25,12 @@ CORE_SOURCES = {
     "hosts/cline/bridge.py": f"{CORE_DIR_REL}/hosts/cline/bridge.py",
     "README.md": f"{CORE_DIR_REL}/README.md",
 }
+OPTIONAL_CORE_SOURCES = {
+    "phase1_core.py": f"{CORE_DIR_REL}/phase1_core.py",
+    "phase2_parsers.py": f"{CORE_DIR_REL}/phase2_parsers.py",
+    "phase2_cascade.py": f"{CORE_DIR_REL}/phase2_cascade.py",
+}
+RALPHLOOP_DIR = "veryfd-ralphloop-multicodedebug"
 
 HOST_SKILLS = {
     "cline": (
@@ -36,10 +42,24 @@ HOST_SKILLS = {
         ".gemini/config/skills/veryfd-local-subagents/SKILL.md",
     ),
 }
+RALPHLOOP_SKILLS = {
+    "cline": (
+        "hosts/cline/SKILL.md",
+        ".cline/skills/veryfd-ralphloop-multicodedebug/SKILL.md",
+    ),
+    "gemini": (
+        "hosts/gemini/SKILL.md",
+        ".gemini/config/skills/veryfd-ralphloop-multicodedebug/SKILL.md",
+    ),
+}
 
 CORE_PATHS = tuple(CORE_SOURCES.values())
-ALL_MANAGED_PATHS = CORE_PATHS + tuple(
-    target for _, target in HOST_SKILLS.values()
+OPTIONAL_CORE_PATHS = tuple(OPTIONAL_CORE_SOURCES.values())
+ALL_MANAGED_PATHS = (
+    CORE_PATHS
+    + OPTIONAL_CORE_PATHS
+    + tuple(target for _, target in HOST_SKILLS.values())
+    + tuple(target for _, target in RALPHLOOP_SKILLS.values())
 )
 KNOWN_HOSTS = frozenset(HOST_SKILLS)
 HASH_RE = re.compile(r"[0-9a-f]{64}")
@@ -217,6 +237,16 @@ def manifest_bytes(installed_hosts: set[str], files: dict[str, str]) -> bytes:
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def expected_files_for_hosts(
+    installed_hosts: set[str],
+) -> tuple[set[str], set[str]]:
+    required = set(CORE_PATHS)
+    required.update(HOST_SKILLS[host][1] for host in installed_hosts)
+    allowed = required | set(OPTIONAL_CORE_PATHS)
+    allowed.update(RALPHLOOP_SKILLS[host][1] for host in installed_hosts)
+    return required, allowed
+
+
 def validate_manifest(document: Any) -> tuple[set[str], dict[str, str]]:
     if not isinstance(document, dict):
         raise AddonError("manifest must contain a JSON object")
@@ -238,9 +268,9 @@ def validate_manifest(document: Any) -> tuple[set[str], dict[str, str]]:
     if not isinstance(files_value, dict):
         raise AddonError("manifest files must be a JSON object")
 
-    expected_paths = set(CORE_PATHS)
-    expected_paths.update(HOST_SKILLS[host][1] for host in installed_hosts)
-    if set(files_value) != expected_paths:
+    required_paths, allowed_paths = expected_files_for_hosts(installed_hosts)
+    file_paths = set(files_value)
+    if not required_paths <= file_paths or not file_paths <= allowed_paths:
         raise AddonError("manifest file list does not match its installed_hosts")
 
     files: dict[str, str] = {}
@@ -282,9 +312,37 @@ def deploy(home: Path, source_dir: Path, selected_hosts: set[str], force: bool) 
         source_relative, target_relative = HOST_SKILLS[host]
         source_to_target[source_relative] = target_relative
 
+    def optional_source_exists(root: Path, relative: str) -> bool:
+        current = root
+        parts = parse_relative_path(relative)
+        for index, component in enumerate(parts):
+            current = current / component
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise AddonError(f"cannot inspect optional source {current}: {exc}") from exc
+            if index < len(parts) - 1 and (
+                stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            ):
+                raise AddonError(f"unsafe source directory: {current}")
+        return True
+
+    for source_relative, target_relative in OPTIONAL_CORE_SOURCES.items():
+        if optional_source_exists(source_dir, source_relative):
+            source_to_target[source_relative] = target_relative
+
     payloads: dict[str, bytes] = {}
     for source_relative, target_relative in source_to_target.items():
         payloads[target_relative] = read_source_file(source_dir, source_relative)
+
+    for host in new_hosts:
+        source_relative, target_relative = RALPHLOOP_SKILLS[host]
+        sibling_source = f"{RALPHLOOP_DIR}/{source_relative}"
+        sibling_root = source_dir.parent
+        if optional_source_exists(sibling_root, sibling_source):
+            payloads[target_relative] = read_source_file(sibling_root, sibling_source)
 
     for relative in payloads:
         state, digest, detail = target_state(home, relative)
