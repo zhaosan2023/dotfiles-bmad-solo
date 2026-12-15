@@ -1,0 +1,370 @@
+import ast
+import contextlib
+import importlib.util
+import io
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+
+ADDON_DIR = Path(__file__).resolve().parents[1]
+RUNNER_PATH = ADDON_DIR / "runner.py"
+BRIDGE_PATH = ADDON_DIR / "hosts" / "cline" / "bridge.py"
+
+
+def load_module(module_name, path):
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+runner = load_module("veryfd_local_subagents_runner", RUNNER_PATH)
+bridge = load_module("veryfd_local_subagents_cline_bridge", BRIDGE_PATH)
+
+
+def valid_config(endpoint="http://127.0.0.1:8000/v1"):
+    return {
+        "endpoint": endpoint,
+        "models": {
+            "review_a": "review-a",
+            "review_b": "review-b",
+            "arbitrator": "arbitrator",
+            "coder": "coder",
+        },
+        "timeouts": {
+            "connect_sec": 1,
+            "read_sec": 1,
+            "total_sec": 2,
+            "lock_wait_sec": 0.2,
+        },
+        "limits": {
+            "max_input_bytes": 4096,
+            "max_response_bytes": 8192,
+            "max_arbitration_bytes": 8192,
+        },
+    }
+
+
+def write_config(path, value, mode=0o600):
+    path.write_text(json.dumps(value), encoding="utf-8")
+    path.chmod(mode)
+
+
+def _cross_process_lock_holder(lock_path, ready, release, result_queue):
+    try:
+        with runner.exclusive_lock(lock_path, 3):
+            ready.set()
+            release.wait(5)
+            result_queue.put("acquired")
+    except BaseException as exc:
+        ready.set()
+        result_queue.put(type(exc).__name__ + ":" + str(exc))
+
+
+class ConfigValidationTests(unittest.TestCase):
+    def test_load_config_rejects_permissions_other_than_0600(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            write_config(config_path, valid_config(), 0o640)
+
+            with self.assertRaises(runner.RunnerError) as caught:
+                runner.load_config(config_path)
+
+        self.assertEqual(caught.exception.code, "CONFIG_ERROR")
+
+    def test_load_config_rejects_api_key_field(self):
+        config = valid_config()
+        config["credentials"] = {"api_key": "must-not-be-stored"}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            write_config(config_path, config)
+
+            with self.assertRaises(runner.RunnerError) as caught:
+                runner.load_config(config_path)
+
+        self.assertEqual(caught.exception.code, "CONFIG_ERROR")
+
+    def test_load_config_rejects_userinfo_and_query_urls(self):
+        invalid_endpoints = (
+            "http://user:password@example.test/v1",
+            "http://example.test/v1?token=secret",
+        )
+
+        for endpoint in invalid_endpoints:
+            with self.subTest(endpoint=endpoint):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    config_path = Path(temp_dir) / "config.json"
+                    write_config(config_path, valid_config(endpoint))
+
+                    with self.assertRaises(runner.RunnerError) as caught:
+                        runner.load_config(config_path)
+
+                self.assertEqual(caught.exception.code, "CONFIG_ERROR")
+
+
+class EndpointNormalizationTests(unittest.TestCase):
+    def test_normalize_endpoint_canonicalizes_scheme_host_port_and_api_suffix(self):
+        self.assertEqual(
+            runner.normalize_endpoint("HTTPS://Example.COM:443/v1/chat/completions/"),
+            ("https", "example.com", 443, "/v1"),
+        )
+        self.assertEqual(
+            runner.normalize_endpoint("http://Example.COM"),
+            ("http", "example.com", 80, "/"),
+        )
+
+    def test_same_endpoint_accepts_equivalent_urls(self):
+        self.assertTrue(
+            runner._same_endpoint(
+                "https://EXAMPLE.com:443/v1/",
+                "https://example.com/v1/chat/completions",
+            )
+        )
+        self.assertFalse(
+            runner._same_endpoint(
+                "http://example.com/v1",
+                "http://example.com/v2",
+            )
+        )
+
+    def test_normalize_endpoint_rejects_userinfo_and_query(self):
+        for endpoint in (
+            "https://user@example.com/v1",
+            "https://example.com/v1?key=value",
+        ):
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaises(ValueError):
+                    runner.normalize_endpoint(endpoint)
+
+
+class BridgeProviderTests(unittest.TestCase):
+    def write_providers(self, path, urls):
+        providers = {
+            "providers": {
+                "provider{}".format(index): {"settings": {"baseUrl": url}}
+                for index, url in enumerate(urls)
+            }
+        }
+        path.write_text(json.dumps(providers), encoding="utf-8")
+
+    def test_same_data_and_control_endpoint_fail_closed_before_request(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lock_path = Path(temp_dir) / "runner.lock"
+            with self.assertRaises(runner.RunnerError) as caught:
+                runner.call_chat_completion(
+                    "http://localhost:8123/v1/chat/completions",
+                    "model",
+                    [{"role": "user", "content": "hello"}],
+                    valid_config(),
+                    control_plane_url="http://LOCALHOST:8123/v1/",
+                    lock_file=lock_path,
+                )
+
+        self.assertEqual(caught.exception.code, "SELF_LOCK_RISK")
+        self.assertFalse(lock_path.exists())
+
+    def test_missing_invalid_and_ambiguous_provider_files_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            missing_path = root / "missing.json"
+            invalid_path = root / "invalid.json"
+            ambiguous_path = root / "ambiguous.json"
+
+            invalid_path.write_text("{invalid", encoding="utf-8")
+            self.write_providers(
+                ambiguous_path,
+                ["http://127.0.0.1:9001/v1", "http://127.0.0.1:9002/v1"],
+            )
+
+            for path in (missing_path, invalid_path, ambiguous_path):
+                with self.subTest(path=path.name):
+                    with self.assertRaises(ValueError):
+                        bridge.read_control_plane(path)
+
+    def test_bridge_rereads_provider_file_after_update(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            providers_path = Path(temp_dir) / "providers.json"
+            first_url = "http://127.0.0.1:9101/v1"
+            second_url = "https://example.test:9443/compatible"
+
+            self.write_providers(providers_path, [first_url])
+            self.assertEqual(bridge.read_control_plane(providers_path), first_url)
+
+            self.write_providers(providers_path, [second_url])
+            self.assertEqual(bridge.read_control_plane(providers_path), second_url)
+
+    def test_bridge_main_forwards_updated_provider_url_and_fails_closed_on_errors(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            providers_path = Path(temp_dir) / "providers.json"
+            first_url = "http://127.0.0.1:9201/v1"
+            second_url = "http://127.0.0.1:9202/v1"
+            self.write_providers(providers_path, [first_url])
+            commands = []
+
+            def fake_run(command, **kwargs):
+                commands.append((command, kwargs))
+                return type("Completed", (), {"returncode": 0})()
+
+            with mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+                first_result = bridge.main(
+                    [
+                        "--providers-file",
+                        str(providers_path),
+                        "doctor",
+                        "--config",
+                        "unused-config.json",
+                    ]
+                )
+                self.write_providers(providers_path, [second_url])
+                second_result = bridge.main(
+                    [
+                        "--providers-file",
+                        str(providers_path),
+                        "doctor",
+                        "--config",
+                        "unused-config.json",
+                    ]
+                )
+
+            self.assertEqual(first_result, 0)
+            self.assertEqual(second_result, 0)
+            self.assertEqual(len(commands), 2)
+            self.assertIn(first_url, commands[0][0])
+            self.assertIn(second_url, commands[1][0])
+            self.assertTrue(all(kwargs.get("shell") is False for _, kwargs in commands))
+
+            ambiguous_path = Path(temp_dir) / "ambiguous.json"
+            self.write_providers(
+                ambiguous_path,
+                ["http://127.0.0.1:9301/v1", "http://127.0.0.1:9302/v1"],
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = bridge.main(
+                    [
+                        "--providers-file",
+                        str(ambiguous_path),
+                        "doctor",
+                        "--config",
+                        "unused-config.json",
+                    ]
+                )
+
+        self.assertEqual(result, 2)
+        self.assertIn("multiple different baseUrl", stderr.getvalue())
+        self.assertEqual(len(commands), 2)
+
+
+class ExclusiveLockTests(unittest.TestCase):
+    @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "requires fork")
+    def test_lock_held_by_another_process_times_out_fail_closed(self):
+        context = multiprocessing.get_context("fork")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lock_path = str(Path(temp_dir) / "runner.lock")
+            ready = context.Event()
+            release = context.Event()
+            result_queue = context.Queue()
+            process = context.Process(
+                target=_cross_process_lock_holder,
+                args=(lock_path, ready, release, result_queue),
+            )
+            process.start()
+            try:
+                self.assertTrue(ready.wait(3))
+                with self.assertRaises(runner.RunnerError) as caught:
+                    with runner.exclusive_lock(lock_path, 0.08):
+                        self.fail("lock unexpectedly acquired while another process holds it")
+                self.assertEqual(caught.exception.code, "LOCK_TIMEOUT")
+            finally:
+                release.set()
+                process.join(timeout=5)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=2)
+
+            self.assertEqual(process.exitcode, 0)
+            self.assertEqual(result_queue.get(timeout=2), "acquired")
+
+
+class SecretAndBoundaryTests(unittest.TestCase):
+    def test_sentinel_secret_is_redacted_from_streams_and_all_artifacts(self):
+        sentinel = "sentinel-secret-value-7f91"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            input_path = root / "input.txt"
+            artifact_dir = root / "artifacts"
+            input_path.write_text("request contains " + sentinel, encoding="utf-8")
+            args = type(
+                "Args",
+                (),
+                {
+                    "artifact_dir": str(artifact_dir),
+                    "input": str(input_path),
+                    "profile": "generic",
+                    "scenario": None,
+                    "control_plane_url": None,
+                    "lock_file": str(root / "runner.lock"),
+                },
+            )()
+            responses = iter(
+                [
+                    "review response " + sentinel,
+                    "second review " + sentinel,
+                    "final response " + sentinel,
+                ]
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+
+            with mock.patch.dict(os.environ, {"SUBAGENT_API_KEY": sentinel}):
+                with mock.patch.object(
+                    runner,
+                    "fetch_models",
+                    return_value=(list(valid_config()["models"].values()), "test-fp"),
+                ), mock.patch.object(
+                    runner, "call_chat_completion", side_effect=lambda *args, **kwargs: next(responses)
+                ):
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        runner.run_review(args, valid_config())
+
+            collected = stdout.getvalue() + stderr.getvalue()
+            artifact_data = b"".join(
+                path.read_bytes()
+                for path in artifact_dir.rglob("*")
+                if path.is_file()
+            )
+
+        self.assertNotIn(sentinel, collected)
+        self.assertNotIn(sentinel.encode("utf-8"), artifact_data)
+        self.assertIn(b"[REDACTED]", artifact_data)
+
+    def test_runner_and_bridge_do_not_import_v4_or_v5_modules(self):
+        for path in (RUNNER_PATH, BRIDGE_PATH):
+            with self.subTest(path=path.name):
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                imported_modules = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        imported_modules.extend(alias.name for alias in node.names)
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        imported_modules.append(node.module)
+
+                forbidden = [
+                    name
+                    for name in imported_modules
+                    if re.search(r"(^|[._])v[45]([._]|$)", name.lower())
+                ]
+                self.assertEqual(forbidden, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
