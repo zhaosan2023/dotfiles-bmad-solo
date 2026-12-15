@@ -58,3 +58,10 @@ For each round:
 ## Mandatory Teardown
 
 Immediately after Rev 3 completes (or on abort), terminate the temporary headless Chromium daemon started for this run with `manage_task(Action="kill", TaskId="<recorded-daemon-task-id>")`. Do not kill a pre-existing instance that was merely verified and reused. Verify no orphan task from this run remains before delivering the synthesized conclusion. The persistent `user-data-dir` is not removed by this cleanup.
+
+## Final Delivery and Host Controller Boundary
+
+- After Rev 3 completes, the host must only faithfully summarize the three rounds' explicit conclusions, disagreements, Rev 3's stated verdict, and limits, with attribution to the relevant round/model and preserving the workers' original wording. Do not add the host's own verdict, explanation, reasoning, or recommendations. Use only these five summary fields: source, status, artifact path, test record, unresolved disagreements; report applicable conclusions, verdict, and limits within those fields without adding fields.
+- The host controller is limited to task assignment, scheduling, and that fixed-format summary. It must not participate in explaining or reasoning through proposals or adjudicating them; write or modify product code, change tests, run ad hoc tests, or independently debug or locate root causes.
+- If the workflow fails, stop and report the failure truthfully; leave retry to the user or a designated worker. Never exceed the host role to rescue the run.
+- These are behavioral soft constraints, not technical isolation. Do not claim hard isolation unless it has been tested on the specific host.

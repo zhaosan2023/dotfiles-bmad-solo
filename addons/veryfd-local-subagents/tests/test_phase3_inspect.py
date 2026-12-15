@@ -19,7 +19,7 @@ class InspectCommandTests(unittest.TestCase):
         self.model = "gpt-6.2-astra"
         self.config = {
             "endpoint": "https://example.invalid/v1/chat/completions",
-            "max_input_bytes": 4096,
+            "limits": {"max_input_bytes": 4096},
             "coder_model": self.model,
             "review_models": [self.model, "reviewer-b", "reviewer-c"],
         }
@@ -61,6 +61,68 @@ class InspectCommandTests(unittest.TestCase):
         self.assertTrue((artifact_dir / "meta.json").is_file())
         self.assertEqual((artifact_dir / "input.txt").read_text(encoding="utf-8"),
                          self.input_path.read_text(encoding="utf-8"))
+
+    def test_inspect_accepts_input_at_configured_limit(self):
+        limit = 32
+        self.input_path.write_bytes(b"x" * limit)
+        self.config["limits"]["max_input_bytes"] = limit
+        artifact_dir = self.root / "boundary-artifacts"
+        with patch.object(runner, "_select_coder_model", return_value=self.model):
+            with patch.object(
+                runner, "fetch_models", return_value=([self.model], "fingerprint")
+            ):
+                with patch.object(
+                    runner, "call_chat_completion", return_value="Read-only findings."
+                ) as call:
+                    status, stdout, _ = self.invoke(
+                        "inspect",
+                        ["--input", str(self.input_path), "--artifact-dir", str(artifact_dir),
+                         "--model", self.model],
+                    )
+        self.assertEqual(status, 0, stdout)
+        call.assert_called_once()
+        metadata = json.loads((artifact_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["input_bytes"], limit)
+        self.assertEqual((artifact_dir / "input.txt").read_bytes(), b"x" * limit)
+
+    def test_inspect_rejects_input_one_byte_over_configured_limit(self):
+        limit = 32
+        self.input_path.write_bytes(b"x" * (limit + 1))
+        self.config["limits"]["max_input_bytes"] = limit
+        with patch.object(runner, "fail", wraps=runner.fail) as fail:
+            with patch.object(runner, "_select_coder_model", return_value=self.model):
+                with patch.object(
+                    runner, "fetch_models", return_value=([self.model], "fingerprint")
+                ):
+                    with patch.object(runner, "call_chat_completion") as call:
+                        status, stdout, stderr = self.invoke(
+                            "inspect",
+                            ["--input", str(self.input_path), "--artifact-dir",
+                             str(self.root / "too-large-artifacts"), "--model", self.model],
+                        )
+        self.assertEqual(status, 2, stdout + stderr)
+        self.assertEqual(fail.call_args.args[0], "INPUT_TOO_LARGE")
+        call.assert_not_called()
+
+    def test_inspect_rejects_missing_or_invalid_input_limit(self):
+        invalid_limits = ({}, {"max_input_bytes": 0}, {"max_input_bytes": "4096"})
+        for limits in invalid_limits:
+            with self.subTest(limits=limits):
+                self.config["limits"] = limits
+                with patch.object(runner, "fail", wraps=runner.fail) as fail:
+                    with patch.object(runner, "_select_coder_model", return_value=self.model):
+                        with patch.object(
+                            runner, "fetch_models", return_value=([self.model], "fingerprint")
+                        ):
+                            with patch.object(runner, "call_chat_completion") as call:
+                                status, stdout, stderr = self.invoke(
+                                    "inspect",
+                                    ["--input", str(self.input_path), "--artifact-dir",
+                                     str(self.root / "invalid-limit-artifacts"), "--model", self.model],
+                                )
+                self.assertEqual(status, 2, stdout + stderr)
+                self.assertEqual(fail.call_args.args[0], "CONFIG_ERROR")
+                call.assert_not_called()
 
     def test_inspect_rejects_unavailable_model(self):
         with patch.object(runner, "_select_coder_model", return_value=self.model):

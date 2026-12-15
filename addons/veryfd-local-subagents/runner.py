@@ -397,7 +397,10 @@ def parse_sse_stream(lines_iter, max_bytes):
         else:
             fail("PROTOCOL_ERROR", "SSE line must be text or bytes")
         if total > max_bytes:
-            fail("RESPONSE_TOO_LARGE", "response exceeded max_response_bytes")
+            fail(
+                "RESPONSE_TOO_LARGE",
+                f"response exceeded max_response_bytes ({total} > {max_bytes})",
+            )
         if line.endswith("\n"):
             line = line[:-1]
         if line.endswith("\r"):
@@ -426,7 +429,10 @@ def _response_lines(response, max_bytes, deadline, read_seconds, connection):
     while True:
         remaining = max_bytes - consumed
         if remaining < 0:
-            fail("RESPONSE_TOO_LARGE", "response exceeded max_response_bytes")
+            fail(
+                "RESPONSE_TOO_LARGE",
+                f"response exceeded max_response_bytes ({consumed} > {max_bytes})",
+            )
         time_left = deadline - time.monotonic()
         if time_left <= 0:
             fail("UNKNOWN_OUTCOME", "total request timeout; request outcome is unknown")
@@ -437,7 +443,10 @@ def _response_lines(response, max_bytes, deadline, read_seconds, connection):
             return
         consumed += len(line)
         if consumed > max_bytes:
-            fail("RESPONSE_TOO_LARGE", "response exceeded max_response_bytes")
+            fail(
+                "RESPONSE_TOO_LARGE",
+                f"response exceeded max_response_bytes ({consumed} > {max_bytes})",
+            )
         yield line
 
 
@@ -1347,13 +1356,14 @@ def run_inspect(args, config):
     _require_models([model], available_models)
 
     try:
-        input_limit = int(config["max_input_bytes"])
-        if input_limit < 0:
-            fail("CONFIG_ERROR", "max_input_bytes must not be negative")
+        input_limit = config["limits"]["max_input_bytes"]
+    except (KeyError, TypeError) as exc:
+        fail("CONFIG_ERROR", "invalid limits.max_input_bytes: " + str(exc))
+    if type(input_limit) is not int or input_limit <= 0:
+        fail("CONFIG_ERROR", "limits.max_input_bytes must be a positive integer")
+    try:
         with open(args.input, "rb") as source:
             input_bytes = source.read(input_limit + 1)
-    except (KeyError, TypeError, ValueError) as exc:
-        fail("CONFIG_ERROR", "invalid max_input_bytes: " + str(exc))
     except OSError as exc:
         fail("INPUT_ERROR", "could not read input: " + str(exc))
     if len(input_bytes) > input_limit:
