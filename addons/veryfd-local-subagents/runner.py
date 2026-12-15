@@ -1016,6 +1016,9 @@ def _finish_patch_generation(directory, repo, config, args, state, original, tes
             "artifact_dir": redact(str(directory)),
             "generation": generated["number"],
             "missing_context": state.get("missing_context_file"),
+            "base_sha": state.get("base_sha"),
+            "stop_reason": generated.get("stop_reason"),
+            "executed_checks": generated.get("executed_checks", []),
         }
         _write_json(directory, "summary.json", summary)
         return summary
@@ -1028,7 +1031,8 @@ def _finish_patch_generation(directory, repo, config, args, state, original, tes
         success = False
     else:
         success, failure_receipt = _apply_and_test(
-            directory, repo, state["base_ref"], test_argv, config, generated
+            directory, repo, state.get("effective_sha", state["base_ref"]),
+            test_argv, config, generated
         )
         if success:
             state["status"] = "SUCCESS"
@@ -1042,6 +1046,9 @@ def _finish_patch_generation(directory, repo, config, args, state, original, tes
                 "patch": "patch_gen" + str(generated["number"]) + ".diff",
                 "sha256": generated["sha256"],
                 "main_worktree_modified": False,
+                "base_sha": state.get("base_sha"),
+                "stop_reason": generated.get("stop_reason"),
+                "executed_checks": generated.get("executed_checks", []),
             }
             _write_json(directory, "summary.json", summary)
             return summary
@@ -1081,10 +1088,27 @@ def _finish_patch_generation(directory, repo, config, args, state, original, tes
         "generation": generated["number"],
         "failure_receipt": "failure_receipt.txt",
         "main_worktree_modified": False,
+        "base_sha": state.get("base_sha"),
+        "stop_reason": generated.get("stop_reason"),
+        "executed_checks": generated.get("executed_checks", []),
     }
     _write_artifact(directory, "failure_receipt.txt", failure_receipt)
     _write_json(directory, "summary.json", summary)
     return summary
+
+
+def _load_phase1_core():
+    import importlib.util
+    import sys
+
+    path = Path(__file__).resolve().parent / "phase1_core.py"
+    spec = importlib.util.spec_from_file_location("phase1_core", str(path))
+    if spec is None or spec.loader is None:
+        raise RunnerError("PHASE1_ERROR", "could not load phase1_core.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def run_patch(args, config):
@@ -1106,12 +1130,25 @@ def run_patch(args, config):
         fail("REPO_ERROR", "repo must be an existing directory")
     repo = _git_root(repo_path)
     base_ref = _validate_base_ref(args.base_ref)
+    phase1_core = _load_phase1_core()
+    try:
+        baseline = phase1_core.prepare_baseline(
+            repo, base_ref, snapshot_dirty=getattr(args, "snapshot_dirty", False)
+        )
+    except phase1_core.Phase1Error as exc:
+        fail(exc.code, exc.message)
+    base_sha = baseline["base_sha"]
+    snapshot_sha = baseline["snapshot_sha"]
+    effective_sha = baseline["effective_sha"]
     _write_artifact(directory, "request.txt", original)
     state = {
         "max_generations": MAX_GENERATIONS,
         "generations": 0,
         "status": "READY",
         "base_ref": redact(base_ref),
+        "base_sha": base_sha,
+        "snapshot_sha": snapshot_sha,
+        "effective_sha": effective_sha,
         "repo": redact(str(repo)),
         "failure_receipt": "",
         "model": model,
@@ -1250,6 +1287,7 @@ def build_parser():
     patch.add_argument("--base-ref", default="HEAD")
     patch.add_argument("--test-argv", required=True)
     patch.add_argument("--auto-repair", action="store_true")
+    patch.add_argument("--snapshot-dirty", action="store_true")
     patch.add_argument("--model")
 
     repair = subparsers.add_parser("repair")
@@ -1329,11 +1367,11 @@ def main(argv=None):
         if args.command == "patch":
             summary = run_patch(args, config)
             _print_json(summary)
-            return 0 if summary["status"] in ("SUCCESS", "MISSING_CONTEXT") else 1
+            return 0 if summary["status"] == "SUCCESS" else 1
         if args.command == "repair":
             summary = run_repair(args, config)
             _print_json(summary)
-            return 0 if summary["status"] in ("SUCCESS", "MISSING_CONTEXT") else 1
+            return 0 if summary["status"] == "SUCCESS" else 1
         fail("ARGUMENT_ERROR", "unsupported command")
     except RunnerError as exc:
         message = redact(exc.message)
