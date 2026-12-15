@@ -524,9 +524,18 @@ def uninstall(home: Path, selected_hosts: set[str], force: bool) -> int:
         return 1
 
     remaining_hosts = installed_hosts - hosts_to_remove
-    paths_to_remove = [HOST_SKILLS[host][1] for host in hosts_to_remove]
+    host_roots = {
+        HOST_SKILLS[host][1].split("/", 1)[0]
+        for host in hosts_to_remove
+    }
+    paths_to_remove = [
+        relative
+        for relative in files
+        if relative.split("/", 1)[0] in host_roots
+    ]
     if not remaining_hosts:
-        paths_to_remove.extend(CORE_PATHS)
+        # Remove every manifest-tracked file, including optional skills and core modules.
+        paths_to_remove = list(files)
 
     for relative in paths_to_remove:
         unlink_managed_file(home, relative)
