@@ -1395,12 +1395,12 @@ def run_inspect(args, config):
     )
     completion = call_chat_completion(
         config["endpoint"],
-        config,
         model,
         [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": input_text},
         ],
+        config,
         control_plane_url=getattr(args, "control_plane_url", None),
     )
     if isinstance(completion, dict):
