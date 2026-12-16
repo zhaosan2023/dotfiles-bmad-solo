@@ -29,6 +29,8 @@ OPTIONAL_CORE_SOURCES = {
     "phase1_core.py": f"{CORE_DIR_REL}/phase1_core.py",
     "phase2_parsers.py": f"{CORE_DIR_REL}/phase2_parsers.py",
     "phase2_cascade.py": f"{CORE_DIR_REL}/phase2_cascade.py",
+    "phase5_scanner.py": f"{CORE_DIR_REL}/phase5_scanner.py",
+    "cascade_cli.py": f"{CORE_DIR_REL}/cascade_cli.py",
 }
 RALPHLOOP_DIR = "veryfd-ralphloop-multicodedebug"
 ONLINE_REVIEW_GEMINI_REL = ".gemini/config/skills/multi-model-adversarial-review/SKILL.md"

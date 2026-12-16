@@ -1269,6 +1269,19 @@ def _add_common_options(parser):
     parser.add_argument("--lock-file")
 
 
+def _load_cascade_cli():
+    import importlib.util
+    import sys
+    path = Path(__file__).resolve().parent / "cascade_cli.py"
+    spec = importlib.util.spec_from_file_location("cascade_cli", str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError("could not load cascade_cli.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cascade_cli"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="runner.py")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1312,6 +1325,22 @@ def build_parser():
     repair.add_argument("--repo", required=True)
     repair.add_argument("--test-argv", required=True)
     repair.add_argument("--model")
+
+    cascade = subparsers.add_parser("cascade")
+    _add_common_options(cascade)
+    cascade.add_argument("--mode", choices=("code", "debug"), default="code")
+    cascade.add_argument("--input", required=True)
+    cascade.add_argument("--artifact-dir", required=True)
+    cascade.add_argument("--repo", required=True)
+    cascade.add_argument("--base-ref", default="HEAD")
+    cascade.add_argument("--snapshot-dirty", action="store_true")
+    cascade.add_argument("--test-argv", required=True)
+    cascade.add_argument("--test-framework", choices=("pytest", "unittest", "generic"), default="unittest")
+    cascade.add_argument("--models")
+    cascade.add_argument("--target-files")
+    cascade.add_argument("--test-files")
+    cascade.add_argument("--deadline-sec", type=float, default=600.0)
+    cascade.add_argument("--max-rounds-per-role", type=int, default=2)
     return parser
 
 
@@ -1431,6 +1460,34 @@ def run_inspect(args, config):
     return summary
 
 
+def _cascade_dispatch(original):
+    import functools
+    import json
+    import sys
+
+    @functools.wraps(original)
+    def wrapped(*call_args, **call_kwargs):
+        argv = call_kwargs.get("argv", call_args[0] if call_args else None)
+        parsed = build_parser().parse_args(argv)
+        if parsed.command != "cascade":
+            return original(*call_args, **call_kwargs)
+        try:
+            loader = globals().get("load_config") or globals().get("_load_config")
+            if not callable(loader):
+                raise RuntimeError("runner configuration loader is unavailable")
+            config_path = getattr(parsed, "config", getattr(parsed, "config_path", None))
+            config = loader(config_path)
+            module = _load_cascade_cli()
+            summary = module.run_cascade_cli(parsed, config, sys.modules[__name__])
+            print(json.dumps(summary, sort_keys=True))
+            return 0 if summary.get("status") == "SUCCESS" and summary.get("exit_code") == 0 else 1
+        except Exception as exc:
+            print(json.dumps({"command": "cascade", "status": "ERROR", "error": str(exc)}, sort_keys=True))
+            return 1
+    return wrapped
+
+
+@_cascade_dispatch
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
