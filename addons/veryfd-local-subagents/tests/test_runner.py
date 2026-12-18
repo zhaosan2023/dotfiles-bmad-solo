@@ -366,5 +366,201 @@ class SecretAndBoundaryTests(unittest.TestCase):
                 self.assertEqual(forbidden, [])
 
 
+class PortFailoverTests(unittest.TestCase):
+    @staticmethod
+    def make_error(code, message, status_code=None, retryable=None):
+        error = runner.RunnerError(code, message)
+        if status_code is not None:
+            error.status_code = status_code
+        if retryable is not None:
+            error.retryable = retryable
+        return error
+
+    def test_primary_endpoint_success_does_not_call_fallback(self):
+        primary = "https://primary.example/v1"
+        fallback = "https://fallback.example/v1"
+        config = valid_config()
+        config["fallback_endpoints"] = [fallback]
+        messages = [{"role": "user", "content": "hello"}]
+
+        with mock.patch.object(
+            runner, "_call_chat_completion_once", return_value="response"
+        ) as call_once:
+            result = runner.call_chat_completion(primary, "model", messages, config)
+
+        self.assertEqual(result, "response")
+        call_once.assert_called_once_with(primary, "model", messages, config, None)
+
+    def test_failover_on_timeout_or_connection_error_preserves_model_suffix(self):
+        primary = "https://primary.example/v1"
+        fallback = "https://fallback.example/v1"
+        model = "gpt-6.2-astra:academic"
+        messages = [{"role": "user", "content": "keep this payload unchanged"}]
+
+        failures = (
+            self.make_error("UNKNOWN_OUTCOME", "timeout"),
+            self.make_error(
+                "HTTP_ERROR", "temporary connection failure", status_code=503, retryable=True
+            ),
+        )
+        for failure in failures:
+            with self.subTest(code=failure.code):
+                config = valid_config()
+                config["fallback_endpoints"] = [fallback]
+                with mock.patch.object(
+                    runner,
+                    "_call_chat_completion_once",
+                    side_effect=[failure, "fallback response"],
+                ) as call_once:
+                    result = runner.call_chat_completion(primary, model, messages, config)
+
+                self.assertEqual(result, "fallback response")
+                self.assertEqual(
+                    call_once.call_args_list,
+                    [
+                        mock.call(primary, model, messages, config, None),
+                        mock.call(fallback, model, messages, config, None),
+                    ],
+                )
+
+    def test_non_retryable_auth_error_stops_immediately(self):
+        primary = "https://primary.example/v1"
+        fallback = "https://fallback.example/v1"
+        config = valid_config()
+        config["fallback_endpoints"] = [fallback]
+        error = self.make_error("HTTP_ERROR", "unauthorized", status_code=401)
+
+        with mock.patch.object(
+            runner, "_call_chat_completion_once", side_effect=error
+        ) as call_once:
+            with self.assertRaises(runner.RunnerError) as caught:
+                runner.call_chat_completion(primary, "model", [], config)
+
+        self.assertIs(caught.exception, error)
+        call_once.assert_called_once_with(primary, "model", [], config, None)
+
+    def test_all_endpoints_exhausted_raises_redacted_summary_and_single_endpoint_preserves_error(self):
+        primary = "https://primary.example/v1"
+        fallback = "https://fallback.example/v1"
+        config = valid_config()
+        config["fallback_endpoints"] = [fallback]
+        first_error = self.make_error(
+            "UNKNOWN_OUTCOME", "timeout; secret=first-secret"
+        )
+        second_error = self.make_error(
+            "HTTP_ERROR", "connection failed; secret=second-secret", status_code=503
+        )
+
+        with mock.patch.object(
+            runner,
+            "_call_chat_completion_once",
+            side_effect=[first_error, second_error],
+        ):
+            with self.assertRaises(runner.RunnerError) as caught:
+                runner.call_chat_completion(primary, "model", [], config)
+
+        self.assertEqual(caught.exception.code, "ENDPOINTS_EXHAUSTED")
+        summary = str(caught.exception)
+        self.assertIn("endpoint 1: UNKNOWN_OUTCOME", summary)
+        self.assertIn("endpoint 2:", summary)
+        self.assertIn("HTTP_ERROR", summary)
+        self.assertIn("status=503", summary)
+        for sensitive_value in (
+            primary,
+            fallback,
+            "first-secret",
+            "second-secret",
+        ):
+            self.assertNotIn(sensitive_value, summary)
+
+        single_config = valid_config()
+        single_error = self.make_error("UNKNOWN_OUTCOME", "single endpoint failed")
+        with mock.patch.object(
+            runner, "_call_chat_completion_once", side_effect=single_error
+        ):
+            with self.assertRaises(runner.RunnerError) as single_caught:
+                runner.call_chat_completion(primary, "model", [], single_config)
+
+        self.assertIs(single_caught.exception, single_error)
+
+    def test_load_config_parses_fallback_endpoints_without_monkey_patching(self):
+        original_call = runner.call_chat_completion
+        first = "https://Backup.example/v1"
+        equivalent = "https://backup.example:443/v1/"
+        second = "http://backup-two.example/v1"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            config = valid_config()
+            config["fallback_endpoints"] = [first, equivalent, second]
+            write_config(config_path, config)
+            parsed = runner.load_config(config_path)
+
+            self.assertEqual(
+                [runner.normalize_endpoint(value) for value in parsed["fallback_endpoints"]],
+                [runner.normalize_endpoint(first), runner.normalize_endpoint(second)],
+            )
+
+            legacy_path = Path(temp_dir) / "legacy-config.json"
+            legacy_config = valid_config()
+            legacy_config["endpoints"] = [first, equivalent]
+            write_config(legacy_path, legacy_config)
+            legacy_parsed = runner.load_config(legacy_path)
+
+        self.assertEqual(
+            [runner.normalize_endpoint(value) for value in legacy_parsed["fallback_endpoints"]],
+            [runner.normalize_endpoint(first)],
+        )
+        self.assertIs(runner.call_chat_completion, original_call)
+
+
+class ModelSuffixValidationTests(unittest.TestCase):
+    def test_review_models_accepts_exact_academic_and_factcheck_suffixes(self):
+        config = valid_config()
+        model_spec = (
+            "gpt-6.2-astra:academic,"
+            "claude-sonnet-5.5:factcheck,"
+            "claude-opus-5.5"
+        )
+
+        self.assertEqual(
+            runner._select_review_models(config, model_spec),
+            [
+                "gpt-6.2-astra:academic",
+                "claude-sonnet-5.5:factcheck",
+                "claude-opus-5.5",
+            ],
+        )
+
+    def test_plain_model_names_containing_keywords_are_accepted(self):
+        config = valid_config()
+        model_spec = "my-academic-model,factcheck-v1,gpt-6.2-astra"
+
+        self.assertEqual(
+            runner._select_review_models(config, model_spec),
+            ["my-academic-model", "factcheck-v1", "gpt-6.2-astra"],
+        )
+
+    def test_invalid_or_duplicate_suffixes_are_rejected(self):
+        config = valid_config()
+        invalid_models = (
+            ":academic",
+            "gpt-6.2-astra:academic:academic",
+            "gpt-6.2-astra:unknown",
+            "gpt-6.2-astra:academic-v2",
+        )
+
+        for model_spec in invalid_models:
+            with self.subTest(selector="review", model_spec=model_spec):
+                with self.assertRaises(runner.RunnerError) as caught:
+                    runner._select_review_models(config, model_spec)
+                self.assertEqual(caught.exception.code, "ARGUMENT_ERROR")
+
+            with self.subTest(selector="coder", model_spec=model_spec):
+                with self.assertRaises(runner.RunnerError) as caught:
+                    runner._select_coder_model(config, cli_model=model_spec)
+                self.assertEqual(caught.exception.code, "ARGUMENT_ERROR")
+
+
 if __name__ == "__main__":
     unittest.main()

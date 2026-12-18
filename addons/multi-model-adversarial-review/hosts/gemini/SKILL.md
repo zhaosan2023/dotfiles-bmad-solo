@@ -15,8 +15,8 @@ description: >-
 
 ## Scope, Routing & Data Boundary
 
-- Use this workflow only for an explicitly requested **online, three-round adversarial reasoning and convergence review**. It does not promise live web retrieval; the prescribed conversation style is **创意** (reasoning without web search).
-- For a local repository audit, route to `veryfd-local-subagents`. For complex coding or root-cause debugging, route to `veryfd-ralphloop-multicodedebug`.
+- **仅用户显式指定 `mcp-devtool` 时触发**本工作流（online 3-round adversarial reasoning and convergence review）。It does not promise live web retrieval; the prescribed conversation style is **创意** (reasoning without web search).
+- **深度研究与事实核查优先路由至本地网关上网外挂**：深度研究路由至 `veryfd-academic-research`，事实核查/联网审计路由至 `veryfd-factcheck`。For a local repository audit, route to `veryfd-local-subagents`. For complex coding or root-cause debugging, route to `veryfd-ralphloop-multicodedebug`.
 - If intent is mixed or ambiguous, clarify the requested scope and obtain the user's decision before sending local material to an external service. Ask the user to review and redact sensitive content before submission.
 - These are behavioral constraints, not technical isolation: prompts and submitted content are sent to StudioGlobal, and this workflow does not technically prevent disclosure.
 

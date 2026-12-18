@@ -284,8 +284,22 @@ def load_config(config_path):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             fail("CONFIG_ERROR", "limits." + name + " must be a positive integer")
         validated_limits[name] = value
+    fallback_value = config.get("fallback_endpoints", config.get("endpoints", []))
+    if not isinstance(fallback_value, list):
+        fail("CONFIG_ERROR", "fallback_endpoints must be a list")
+    fallback_endpoints = []
+    seen_endpoints = {normalize_endpoint(config["endpoint"])}
+    for index, fallback in enumerate(fallback_value):
+        try:
+            normalized_fallback = normalize_endpoint(fallback)
+        except (TypeError, ValueError) as exc:
+            fail("CONFIG_ERROR", "invalid fallback_endpoints[" + str(index) + "]: " + str(exc))
+        if normalized_fallback not in seen_endpoints:
+            seen_endpoints.add(normalized_fallback)
+            fallback_endpoints.append(fallback)
     return {
         "endpoint": config["endpoint"],
+        "fallback_endpoints": fallback_endpoints,
         "models": models,
         "timeouts": validated_timeouts,
         "limits": validated_limits,
@@ -450,25 +464,8 @@ def _response_lines(response, max_bytes, deadline, read_seconds, connection):
         yield line
 
 
-def call_chat_completion(
-    endpoint,
-    model,
-    messages,
-    config,
-    control_plane_url=None,
-    lock_file=None,
-):
-    try:
-        normalized_endpoint = normalize_endpoint(endpoint)
-    except (TypeError, ValueError) as exc:
-        fail("URL_ERROR", "invalid data-plane endpoint: " + str(exc))
-    if control_plane_url is not None:
-        try:
-            normalized_control = normalize_endpoint(control_plane_url)
-        except (TypeError, ValueError) as exc:
-            fail("URL_ERROR", "invalid control-plane URL: " + str(exc))
-        if normalized_endpoint == normalized_control:
-            fail("SELF_LOCK_RISK", "control-plane and data-plane endpoints are the same")
+def _call_chat_completion_once(endpoint, model, messages, config, lock_file=None):
+    normalized_endpoint = normalize_endpoint(endpoint)
     parsed = urllib.parse.urlsplit(endpoint)
     target = parsed.path or "/"
     body_object = {
@@ -513,7 +510,9 @@ def call_chat_completion(
             if 300 <= response.status < 400:
                 fail("HTTP_REDIRECT", "HTTP redirects are forbidden")
             if response.status < 200 or response.status >= 300:
-                fail("HTTP_ERROR", "endpoint returned HTTP status " + str(response.status))
+                error = RunnerError("HTTP_ERROR", "endpoint returned HTTP status " + str(response.status))
+                error.status_code = response.status
+                raise error
             try:
                 result = parse_sse_stream(
                     _response_lines(
@@ -535,10 +534,85 @@ def call_chat_completion(
         except (socket.timeout, TimeoutError, OSError, http.client.HTTPException) as exc:
             if request_started:
                 fail("UNKNOWN_OUTCOME", "HTTP request failed; request outcome is unknown: " + str(exc))
-            fail("HTTP_ERROR", "could not connect to endpoint: " + str(exc))
+            error = RunnerError("HTTP_ERROR", redact("could not connect to endpoint: " + str(exc)))
+            error.retryable = True
+            raise error
         finally:
             if connection is not None:
                 connection.close()
+
+
+def call_chat_completion(
+    endpoint,
+    model,
+    messages,
+    config,
+    control_plane_url=None,
+    lock_file=None,
+):
+    try:
+        normalized_endpoint = normalize_endpoint(endpoint)
+    except (TypeError, ValueError) as exc:
+        fail("URL_ERROR", "invalid data-plane endpoint: " + str(exc))
+    if not isinstance(config, dict):
+        fail("CONFIG_ERROR", "chat completion config must be an object")
+    fallback_value = config.get("fallback_endpoints", config.get("endpoints", []))
+    if not isinstance(fallback_value, list):
+        fail("CONFIG_ERROR", "fallback_endpoints must be a list")
+    candidates = [(endpoint, normalized_endpoint)]
+    seen_endpoints = {normalized_endpoint}
+    for index, fallback in enumerate(fallback_value):
+        try:
+            normalized_fallback = normalize_endpoint(fallback)
+        except (TypeError, ValueError) as exc:
+            fail("CONFIG_ERROR", "invalid fallback_endpoints[" + str(index) + "]: " + str(exc))
+        if normalized_fallback not in seen_endpoints:
+            seen_endpoints.add(normalized_fallback)
+            candidates.append((fallback, normalized_fallback))
+    normalized_control = None
+    if control_plane_url is not None:
+        try:
+            normalized_control = normalize_endpoint(control_plane_url)
+        except (TypeError, ValueError) as exc:
+            fail("URL_ERROR", "invalid control-plane URL: " + str(exc))
+    if normalized_control is not None and any(
+        normalized == normalized_control for unused_url, normalized in candidates
+    ):
+        fail("SELF_LOCK_RISK", "control-plane and data-plane endpoints are the same")
+    try:
+        timeouts = config["timeouts"]
+        limits = config["limits"]
+        if not isinstance(timeouts, dict) or not isinstance(limits, dict):
+            raise TypeError
+        for name in ("connect_sec", "read_sec", "total_sec"):
+            _config_number(timeouts[name], "timeouts." + name, 0.01)
+        _config_number(timeouts["lock_wait_sec"], "timeouts.lock_wait_sec", 0)
+        response_limit = limits["max_response_bytes"]
+        if isinstance(response_limit, bool) or not isinstance(response_limit, int) or response_limit < 1:
+            fail("CONFIG_ERROR", "limits.max_response_bytes must be a positive integer")
+    except RunnerError:
+        raise
+    except (KeyError, TypeError) as exc:
+        fail("CONFIG_ERROR", "invalid chat completion config: " + str(exc))
+
+    failures = []
+    for index, (candidate, unused_normalized) in enumerate(candidates):
+        try:
+            return _call_chat_completion_once(candidate, model, messages, config, lock_file)
+        except RunnerError as exc:
+            status = getattr(exc, "status_code", None)
+            retryable = getattr(exc, "retryable", False) or exc.code == "UNKNOWN_OUTCOME"
+            if status is not None:
+                retryable = status in (500, 502, 503, 504)
+            if not retryable:
+                raise
+            if len(candidates) == 1:
+                raise
+            summary = "endpoint " + str(index + 1) + ": " + exc.code
+            if status is not None:
+                summary += " status=" + str(status)
+            failures.append(redact(summary))
+    fail("ENDPOINTS_EXHAUSTED", "all candidate endpoints failed: " + "; ".join(failures))
 
 
 def _safe_artifact_dir(path):
@@ -640,6 +714,18 @@ def _review_prompts(profile, scenario):
     return review_system, arbitration_system
 
 
+def _validate_model_suffix(model_id, label):
+    if ":" not in model_id:
+        return model_id
+    parts = model_id.split(":")
+    if len(parts) != 2 or not parts[0] or parts[1] not in ("academic", "factcheck"):
+        fail(
+            "ARGUMENT_ERROR",
+            label + " must use a non-empty base model ID with the exact suffix :academic or :factcheck",
+        )
+    return model_id
+
+
 def _validate_model_ids(model_ids, label, expected_count):
     if len(model_ids) != expected_count:
         fail(
@@ -653,6 +739,8 @@ def _validate_model_ids(model_ids, label, expected_count):
         for model_id in model_ids
     ):
         fail("ARGUMENT_ERROR", label + " must contain non-empty exact model IDs")
+    for model_id in model_ids:
+        _validate_model_suffix(model_id, label)
     if len(set(model_ids)) != len(model_ids):
         fail("ARGUMENT_ERROR", label + " must not contain duplicate model IDs")
     return model_ids
@@ -684,6 +772,7 @@ def _select_coder_model(config, cli_model=None, saved_model=None):
         label = "configured coder model"
     if not isinstance(model, str) or not model or model != model.strip():
         fail("ARGUMENT_ERROR", label + " must be a non-empty exact model ID")
+    _validate_model_suffix(model, label)
     return model
 
 
