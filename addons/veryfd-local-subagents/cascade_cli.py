@@ -26,20 +26,156 @@ phase2_cascade = _load_sibling("phase2_cascade")
 phase5_scanner = _load_sibling("phase5_scanner")
 
 
+def format_json_error_receipt(raw_text: str, exc: Exception) -> str:
+    """Return a compact, safely escaped receipt for a parsing failure."""
+    try:
+        byte_count = len(raw_text.encode("utf-8"))
+    except (UnicodeEncodeError, AttributeError):
+        byte_count = "unencodable"
+    parts = ["error=" + repr(str(exc)), "utf8_bytes=" + str(byte_count)]
+    if hasattr(exc, "pos"):
+        pos = exc.pos
+        parts.append("err.pos=" + repr(pos))
+        if isinstance(pos, int):
+            parts.append("slice=" + repr(raw_text[max(0, pos - 80):pos + 80]))
+    return "; ".join(parts)
+
+
+def derive_deterministic_nonce(canonical_text: str, attempt_index: int = 0,
+                               max_salts: int = 16) -> str:
+    """Derive a stable nonce, trying salts until it is absent from the text."""
+    prefix = (b"veryfd-edit-v2\x00" +
+              canonical_text.encode("utf-8", errors="surrogatepass") + b"\x00" +
+              str(attempt_index).encode("ascii") + b"\x00")
+    for salt in range(max_salts):
+        nonce = hashlib.sha256(prefix + str(salt).encode("ascii")).hexdigest()[:32]
+        if nonce not in canonical_text:
+            return nonce
+    raise ValueError("unable to derive collision-free nonce")
+
+
+def _strict_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key: " + str(key))
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError("non-finite JSON constant is not allowed: " + value)
+
+
+def _is_lower_hex_nonce(value):
+    return (isinstance(value, str) and len(value) == 32 and
+            all(char in "0123456789abcdef" for char in value))
+
+
+def _is_block_id(value):
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    return (isinstance(value, str) and 1 <= len(value) <= 32 and
+            all(char in allowed for char in value))
+
+
+def _require_compact_json(line):
+    in_string = False
+    escaped = False
+    for char in line:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in " \t\r":
+            raise ValueError("manifest must be compact JSON")
+
+
 def parse_strict_edit_payload(raw_text: str) -> dict:
     """Parse a closed-schema JSON edit payload; reject prose and extra keys."""
     if not isinstance(raw_text, str):
         raise ValueError("model response must be text")
-    payload = json.loads(raw_text.strip())
-    if not isinstance(payload, dict):
-        raise ValueError("payload must be a JSON object")
-    if set(payload) - {"summary", "operations"}:
-        raise ValueError("payload contains unknown keys")
-    if not isinstance(payload.get("summary"), str):
+    try:
+        payload = json.loads(raw_text.strip())
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object")
+        if set(payload) - {"summary", "operations"}:
+            raise ValueError("payload contains unknown keys")
+        if not isinstance(payload.get("summary"), str):
+            raise ValueError("summary must be a string")
+        operations = payload.get("operations")
+        if not isinstance(operations, list) or not operations:
+            raise ValueError("operations must be a non-empty list")
+        for index, operation in enumerate(operations):
+            where = "operation " + str(index)
+            if not isinstance(operation, dict):
+                raise ValueError(where + " must be an object")
+            op = operation.get("op")
+            path = operation.get("path")
+            if op not in ("create", "overwrite", "replace", "delete"):
+                raise ValueError(where + " has an invalid op")
+            if not isinstance(path, str) or not path:
+                raise ValueError(where + " path must be a non-empty string")
+            allowed = {"op", "path"}
+            if op in ("create", "overwrite"):
+                allowed.add("content")
+                if not isinstance(operation.get("content"), str):
+                    raise ValueError(where + " content must be a string")
+            elif op == "replace":
+                allowed.update(("search", "replace"))
+                if not isinstance(operation.get("search"), str) or not operation["search"]:
+                    raise ValueError(where + " search must be a non-empty string")
+                if not isinstance(operation.get("replace"), str):
+                    raise ValueError(where + " replace must be a string")
+            if set(operation) - allowed:
+                raise ValueError(where + " contains unknown keys")
+        return payload
+    except (ValueError, TypeError) as exc:
+        receipt = format_json_error_receipt(raw_text, exc)
+        if isinstance(exc, json.JSONDecodeError):
+            exc.msg += "; " + receipt
+        else:
+            exc.args = (str(exc) + "; " + receipt,)
+        raise
+
+
+def parse_hybrid_edit_payload(raw_text: str, expected_nonce: str) -> dict:
+    """Parse a compact JSON manifest followed by nonce-delimited content blocks."""
+    if not isinstance(raw_text, str):
+        raise ValueError("model response must be text")
+    if not _is_lower_hex_nonce(expected_nonce):
+        raise ValueError("expected_nonce must be 32 lowercase hexadecimal characters")
+    if "\n" not in raw_text:
+        raise ValueError("hybrid payload is missing its manifest line terminator")
+    manifest_line, remainder = raw_text.split("\n", 1)
+    if "\r" in manifest_line:
+        raise ValueError("manifest line must not contain carriage returns")
+    _require_compact_json(manifest_line)
+    manifest = json.loads(manifest_line, object_pairs_hook=_strict_json_pairs,
+                          parse_constant=_reject_json_constant)
+    if not isinstance(manifest, dict) or set(manifest) != {"summary", "operations"}:
+        raise ValueError("manifest must contain only summary and operations")
+    if not isinstance(manifest["summary"], str):
         raise ValueError("summary must be a string")
-    operations = payload.get("operations")
+    operations = manifest["operations"]
     if not isinstance(operations, list) or not operations:
         raise ValueError("operations must be a non-empty list")
+
+    references = []
+    seen_references = set()
+
+    def add_reference(block_id, where):
+        if not _is_block_id(block_id):
+            raise ValueError(where + " has an invalid block reference")
+        if block_id in seen_references:
+            raise ValueError("duplicate block reference: " + block_id)
+        seen_references.add(block_id)
+        references.append(block_id)
+
     for index, operation in enumerate(operations):
         where = "operation " + str(index)
         if not isinstance(operation, dict):
@@ -52,18 +188,67 @@ def parse_strict_edit_payload(raw_text: str) -> dict:
             raise ValueError(where + " path must be a non-empty string")
         allowed = {"op", "path"}
         if op in ("create", "overwrite"):
-            allowed.add("content")
-            if not isinstance(operation.get("content"), str):
+            allowed.update(("content", "content_ref"))
+            has_content = "content" in operation
+            has_ref = "content_ref" in operation
+            if has_content == has_ref:
+                raise ValueError(where + " must contain exactly one of content or content_ref")
+            if has_content and not isinstance(operation["content"], str):
                 raise ValueError(where + " content must be a string")
+            if has_ref:
+                add_reference(operation["content_ref"], where)
         elif op == "replace":
-            allowed.update(("search", "replace"))
-            if not isinstance(operation.get("search"), str) or not operation["search"]:
+            allowed.update(("search", "search_ref", "replace", "replace_ref"))
+            has_search = "search" in operation
+            has_search_ref = "search_ref" in operation
+            has_replace = "replace" in operation
+            has_replace_ref = "replace_ref" in operation
+            if has_search == has_search_ref:
+                raise ValueError(where + " must contain exactly one of search or search_ref")
+            if has_replace == has_replace_ref:
+                raise ValueError(where + " must contain exactly one of replace or replace_ref")
+            if has_search and (not isinstance(operation["search"], str) or
+                               not operation["search"]):
                 raise ValueError(where + " search must be a non-empty string")
-            if not isinstance(operation.get("replace"), str):
+            if has_replace and not isinstance(operation["replace"], str):
                 raise ValueError(where + " replace must be a string")
+            if has_search_ref:
+                add_reference(operation["search_ref"], where)
+            if has_replace_ref:
+                add_reference(operation["replace_ref"], where)
         if set(operation) - allowed:
             raise ValueError(where + " contains unknown keys")
-    return payload
+
+    contents = {}
+    cursor = 0
+    for block_id in references:
+        start_marker = "<<<BLOCK:" + block_id + ":" + expected_nonce + ">>>>\n"
+        if not remainder.startswith(start_marker, cursor):
+            raise ValueError("missing or out-of-order block: " + block_id)
+        cursor += len(start_marker)
+        end_marker = "\n<<<END_BLOCK:" + block_id + ":" + expected_nonce + ">>>>\n"
+        end_position = remainder.find(end_marker, cursor)
+        if end_position < 0:
+            raise ValueError("missing end marker for block: " + block_id)
+        contents[block_id] = remainder[cursor:end_position]
+        cursor = end_position + len(end_marker)
+    if remainder[cursor:] not in ("EOF", "EOF\n"):
+        raise ValueError("hybrid payload must end with EOF and contain no trailing text")
+
+    resolved = []
+    for operation in operations:
+        op = operation["op"]
+        result = {"op": op, "path": operation["path"]}
+        if op in ("create", "overwrite"):
+            result["content"] = (operation["content"] if "content" in operation else
+                                 contents[operation["content_ref"]])
+        elif op == "replace":
+            result["search"] = (operation["search"] if "search" in operation else
+                                contents[operation["search_ref"]])
+            result["replace"] = (operation["replace"] if "replace" in operation else
+                                 contents[operation["replace_ref"]])
+        resolved.append(result)
+    return {"summary": manifest["summary"], "operations": resolved}
 
 
 def _parse_argv(value):

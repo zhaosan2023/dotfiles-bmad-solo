@@ -996,7 +996,16 @@ def _generate_patch(directory, config, args, state, original, receipt=None, prev
     state["status"] = "GENERATING"
     _save_state(directory, state)
     _progress("Patch generation " + str(number) + " of " + str(MAX_GENERATIONS))
+    cascade_cli = _load_cascade_cli()
+    nonce = cascade_cli.derive_deterministic_nonce(original, attempt_index=number)
     messages = _patch_messages(original, receipt, previous_patch, missing_context)
+    messages[1]["content"] += (
+        "\n\nEdit transport instructions:\n"
+        "Return one JSON object with summary and operations. For raw edit content, use the "
+        "hybrid delimited-block format supported by the parser, beginning block markers with "
+        "<<<BLOCK:. Use this exact nonce for the delimited blocks and do not alter it:\n"
+        + str(nonce)
+    )
     if sum(len(item["content"].encode("utf-8")) for item in messages) > config["limits"]["max_arbitration_bytes"]:
         state["status"] = "BUDGET_EXCEEDED"
         _save_state(directory, state)
@@ -1020,10 +1029,16 @@ def _generate_patch(directory, config, args, state, original, receipt=None, prev
     response_name = "patch_gen" + str(number) + ".response.txt"
     _write_artifact(directory, response_name, response)
     try:
-        payload = _load_cascade_cli().parse_strict_edit_payload(response)
+        stripped_response = response.lstrip()
+        if stripped_response.startswith(("```", "~~~")):
+            raise ValueError("Markdown fences are not allowed")
+        if "<<<BLOCK:" in response:
+            payload = cascade_cli.parse_hybrid_edit_payload(response, nonce)
+        else:
+            payload = cascade_cli.parse_strict_edit_payload(response)
         operations = payload["operations"]
     except Exception as exc:
-        receipt_text = "Invalid strict JSON edit payload: " + redact(exc)
+        receipt_text = redact(cascade_cli.format_json_error_receipt(response, exc))
         _write_artifact(directory, "failure_receipt.txt", receipt_text)
         state["status"] = "INVALID_PATCH"
         state["failure_receipt"] = receipt_text

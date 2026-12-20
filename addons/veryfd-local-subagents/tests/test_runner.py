@@ -665,5 +665,179 @@ class PatchRepairJsonContractTests(unittest.TestCase):
         self.assertEqual(result["kind"], "MISSING_CONTEXT")
 
 
+class HybridDelimitedTransportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cascade_cli = load_module(
+            "veryfd_local_subagents_cascade_cli", ADDON_DIR / "cascade_cli.py"
+        )
+
+    @staticmethod
+    def make_payload(operations):
+        return {"summary": "hybrid transport regression", "operations": operations}
+
+    @staticmethod
+    def make_raw_payload(payload, nonce, blocks):
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for block_id, content in blocks:
+            raw += (
+                "<<<BLOCK:{}:{}>>>>\n".format(block_id, nonce)
+                + content
+                + "\n<<<END_BLOCK:{}:{}>>>>\n".format(block_id, nonce)
+            )
+        return raw + "EOF\n"
+
+    def assert_no_reference_keys(self, value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                self.assertFalse(key.endswith("_ref"), "unresolved reference key: " + key)
+                self.assert_no_reference_keys(child)
+        elif isinstance(value, list):
+            for child in value:
+                self.assert_no_reference_keys(child)
+
+    def test_format_json_error_receipt_includes_utf8_bytes_and_pos_slice(self):
+        raw_text = "left 雪 bad right"
+        pos = raw_text.index("bad")
+        exc = json.JSONDecodeError("Expecting value", raw_text, pos)
+
+        receipt = self.cascade_cli.format_json_error_receipt(raw_text, exc)
+
+        self.assertIn(str(len(raw_text.encode("utf-8"))), receipt)
+        self.assertIn(str(pos), receipt)
+        self.assertIn("left", receipt)
+        self.assertIn("right", receipt)
+
+    def test_derive_deterministic_nonce_is_stable_and_avoids_collision(self):
+        derive = self.cascade_cli.derive_deterministic_nonce
+        canonical_text = '{"summary":"stable nonce"}'
+        first = derive(canonical_text)
+
+        self.assertEqual(derive(canonical_text), first)
+        self.assertRegex(first, r"^[0-9a-f]{32}$")
+        collided = derive("canonical text containing " + first)
+        self.assertNotEqual(collided, first)
+        self.assertRegex(collided, r"^[0-9a-f]{32}$")
+        with self.assertRaises(ValueError):
+            derive(canonical_text, max_salts=0)
+
+    def test_parse_hybrid_edit_payload_preserves_mermaid_quotes_backticks_and_replace_newlines(self):
+        nonce = "0123456789abcdef0123456789abcdef"
+        overwrite_content = (
+            'flowchart TD\n    A["quoted"] --> B[`tick`]\n\n'
+            "first line\r\nsecond line\n"
+        )
+        leading_trailing_search = "\nsearch with blank edges\n"
+        leading_trailing_replace = "\nreplacement with blank edges\n"
+        plain_search = "plain search"
+        plain_replace = "plain replacement"
+        operations = [
+            {"op": "overwrite", "path": "diagram.mmd", "content_ref": "b_content"},
+            {
+                "op": "replace",
+                "path": "notes.md",
+                "search_ref": "b_search_blank",
+                "replace_ref": "b_replace_blank",
+            },
+            {
+                "op": "replace",
+                "path": "notes.md",
+                "search_ref": "b_search_plain",
+                "replace_ref": "b_replace_plain",
+            },
+            {"op": "overwrite", "path": "empty.txt", "content_ref": "b_empty"},
+        ]
+        payload = self.make_payload(operations)
+        blocks = [
+            ("b_content", overwrite_content),
+            ("b_search_blank", leading_trailing_search),
+            ("b_replace_blank", leading_trailing_replace),
+            ("b_search_plain", plain_search),
+            ("b_replace_plain", plain_replace),
+            ("b_empty", ""),
+        ]
+        raw = self.make_raw_payload(payload, nonce, blocks)
+
+        parsed = self.cascade_cli.parse_hybrid_edit_payload(raw, nonce)
+        strict_payload = self.make_payload(
+            [
+                {"op": "overwrite", "path": "diagram.mmd", "content": overwrite_content},
+                {
+                    "op": "replace",
+                    "path": "notes.md",
+                    "search": leading_trailing_search,
+                    "replace": leading_trailing_replace,
+                },
+                {
+                    "op": "replace",
+                    "path": "notes.md",
+                    "search": plain_search,
+                    "replace": plain_replace,
+                },
+                {"op": "overwrite", "path": "empty.txt", "content": ""},
+            ]
+        )
+        strict_parsed = self.cascade_cli.parse_strict_edit_payload(
+            json.dumps(strict_payload, ensure_ascii=False)
+        )
+
+        self.assertEqual(parsed, strict_parsed)
+        self.assertEqual(parsed["operations"][0]["content"], overwrite_content)
+        self.assertEqual(parsed["operations"][1]["search"], leading_trailing_search)
+        self.assertEqual(parsed["operations"][1]["replace"], leading_trailing_replace)
+        self.assertEqual(parsed["operations"][2]["search"], plain_search)
+        self.assertEqual(parsed["operations"][2]["replace"], plain_replace)
+        self.assertEqual(parsed["operations"][3]["content"], "")
+        self.assert_no_reference_keys(parsed)
+
+    def test_parse_hybrid_edit_payload_rejects_malformed_and_fails_closed(self):
+        nonce = "fedcba9876543210fedcba9876543210"
+        valid_operation = {
+            "op": "overwrite",
+            "path": "file.txt",
+            "content_ref": "b_content",
+        }
+
+        duplicate_json = (
+            '{"summary":"first","summary":"second","operations":[]}\nEOF\n'
+        )
+        with self.subTest(case="duplicate JSON key"), self.assertRaises(ValueError):
+            self.cascade_cli.parse_hybrid_edit_payload(duplicate_json, nonce)
+
+        valid_payload = self.make_payload([valid_operation])
+        valid_raw = self.make_raw_payload(valid_payload, nonce, [("b_content", "content")])
+        with self.subTest(case="trailing garbage") , self.assertRaises(ValueError):
+            self.cascade_cli.parse_hybrid_edit_payload(valid_raw + "garbage", nonce)
+
+        missing_block_raw = self.make_raw_payload(valid_payload, nonce, [])
+        with self.subTest(case="missing block"), self.assertRaises(ValueError):
+            self.cascade_cli.parse_hybrid_edit_payload(missing_block_raw, nonce)
+
+        ordered_payload = self.make_payload(
+            [
+                {"op": "overwrite", "path": "a.txt", "content_ref": "b_first"},
+                {"op": "overwrite", "path": "b.txt", "content_ref": "b_second"},
+            ]
+        )
+        reversed_blocks = self.make_raw_payload(
+            ordered_payload, nonce, [("b_second", "second"), ("b_first", "first")]
+        )
+        with self.subTest(case="out-of-order blocks"), self.assertRaises(ValueError):
+            self.cascade_cli.parse_hybrid_edit_payload(reversed_blocks, nonce)
+
+        orphan_block_raw = self.make_raw_payload(
+            valid_payload,
+            nonce,
+            [("b_content", "content"), ("b_unknown", "unreferenced")],
+        )
+        with self.subTest(case="unknown reference"), self.assertRaises(ValueError):
+            self.cascade_cli.parse_hybrid_edit_payload(orphan_block_raw, nonce)
+
+        start_marker = "<<<BLOCK:b_content:{}>>>>\n".format(nonce)
+        crlf_structure = valid_raw.replace(start_marker, start_marker[:-1] + "\r\n", 1)
+        with self.subTest(case="CRLF structural line"), self.assertRaises(ValueError):
+            self.cascade_cli.parse_hybrid_edit_payload(crlf_structure, nonce)
+
+
 if __name__ == "__main__":
     unittest.main()
