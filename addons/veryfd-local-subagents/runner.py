@@ -601,7 +601,14 @@ def call_chat_completion(
             return _call_chat_completion_once(candidate, model, messages, config, lock_file)
         except RunnerError as exc:
             status = getattr(exc, "status_code", None)
-            retryable = getattr(exc, "retryable", False) or exc.code == "UNKNOWN_OUTCOME"
+            retryable = (
+                getattr(exc, "retryable", False)
+                or exc.code == "UNKNOWN_OUTCOME"
+                or (
+                    exc.code == "PROTOCOL_ERROR"
+                    and exc.message == "SSE stream ended without [DONE]"
+                )
+            )
             if status is not None:
                 retryable = status in (500, 502, 503, 504)
             if not retryable:
@@ -964,22 +971,20 @@ def _save_state(directory, state):
 
 def _patch_messages(original, receipt=None, previous_patch=None, missing_context=None):
     system = (
-        "You are a coding assistant. Return only a raw unified diff that applies to the "
-        "provided repository base. Do not use Markdown fences or explanations. If essential "
-        "context is missing, return MISSING_CONTEXT: followed by the exact missing file paths "
-        "or symbols, one per line. Do not claim tests were run."
+        "Return only one plain JSON object with exactly the keys summary and operations. "
+        "operations may contain create, overwrite, replace, or delete edits. Do not use "
+        "Markdown fences or text outside the JSON object. If essential context is missing, "
+        "return MISSING_CONTEXT: followed by the exact missing file paths or symbols, one "
+        "per line. Do not claim tests were run."
     )
     user = "Change request:\n" + original
     if previous_patch is not None:
-        user += "\n\nPrevious generated diff:\n" + previous_patch
+        user += "\n\nPrevious generated edit response:\n" + previous_patch
     if missing_context is not None:
         user += "\n\nPrevious context request:\n" + missing_context
     if receipt is not None:
         user += "\n\nFailure receipt from isolated worktree:\n" + receipt
-    return [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
 def _generate_patch(directory, config, args, state, original, receipt=None, previous_patch=None,
@@ -991,25 +996,15 @@ def _generate_patch(directory, config, args, state, original, receipt=None, prev
     state["status"] = "GENERATING"
     _save_state(directory, state)
     _progress("Patch generation " + str(number) + " of " + str(MAX_GENERATIONS))
-    messages = _patch_messages(
-        original,
-        receipt=receipt,
-        previous_patch=previous_patch,
-        missing_context=missing_context,
-    )
-    combined_size = sum(len(message["content"].encode("utf-8")) for message in messages)
-    if combined_size > config["limits"]["max_arbitration_bytes"]:
+    messages = _patch_messages(original, receipt, previous_patch, missing_context)
+    if sum(len(item["content"].encode("utf-8")) for item in messages) > config["limits"]["max_arbitration_bytes"]:
         state["status"] = "BUDGET_EXCEEDED"
         _save_state(directory, state)
         fail("BUDGET_EXCEEDED", "patch request exceeded max_arbitration_bytes")
     try:
         response = call_chat_completion(
-            config["endpoint"],
-            state["model"],
-            messages,
-            config,
-            control_plane_url=args.control_plane_url,
-            lock_file=args.lock_file,
+            config["endpoint"], state["model"], messages, config,
+            control_plane_url=args.control_plane_url, lock_file=args.lock_file,
         )
     except RunnerError as exc:
         state["status"] = exc.code
@@ -1022,87 +1017,77 @@ def _generate_patch(directory, config, args, state, original, receipt=None, prev
         state["missing_context_file"] = "missing_context_gen" + str(number) + ".txt"
         _save_state(directory, state)
         return {"kind": "MISSING_CONTEXT", "number": number, "text": response}
-    if "```" in response:
-        _write_artifact(directory, "patch_gen" + str(number) + ".response.txt", response)
+    response_name = "patch_gen" + str(number) + ".response.txt"
+    _write_artifact(directory, response_name, response)
+    try:
+        payload = _load_cascade_cli().parse_strict_edit_payload(response)
+        operations = payload["operations"]
+    except Exception as exc:
+        receipt_text = "Invalid strict JSON edit payload: " + redact(exc)
+        _write_artifact(directory, "failure_receipt.txt", receipt_text)
         state["status"] = "INVALID_PATCH"
-        state["failure_receipt"] = "Model output contained a Markdown code fence."
+        state["failure_receipt"] = receipt_text
         _save_state(directory, state)
-        return {"kind": "FAILURE", "number": number, "receipt": state["failure_receipt"]}
-    patch_path = _write_artifact(directory, "patch_gen" + str(number) + ".diff", response)
-    digest = hashlib.sha256(response.encode("utf-8")).hexdigest()
-    state["patch_sha256"] = digest
-    state["last_patch"] = patch_path.name
+        return {"kind": "FAILURE", "number": number, "receipt": receipt_text}
+    state["last_patch"] = response_name
+    state["patch_sha256"] = hashlib.sha256(response.encode("utf-8")).hexdigest()
     _save_state(directory, state)
-    return {"kind": "DIFF", "number": number, "text": response, "sha256": digest}
+    return {
+        "kind": "OPERATIONS", "number": number, "operations": operations,
+        "base_sha": state["base_sha"], "text": response,
+    }
 
 
-def _apply_and_test(directory, repo, base_ref, test_argv, config, generated):
+def _verify_patch(directory, repo, base_ref, test_argv, config, generated):
     number = generated["number"]
     worktree_parent = None
     worktree = None
     receipt_parts = []
-    result_status = "FAILED"
     try:
         worktree_parent = Path(tempfile.mkdtemp(prefix="veryfd-subagent-worktree-"))
         worktree = worktree_parent / "tree"
-        add_result = _run_process(
+        added = _run_process(
             ["git", "worktree", "add", "--detach", str(worktree), base_ref],
-            repo,
-            config["timeouts"]["total_sec"],
+            repo, config["timeouts"]["total_sec"],
         )
-        _write_process_result(directory, "worktree_add_gen" + str(number), add_result)
-        if add_result[0] != 0:
-            receipt_parts.append("git worktree add failed:\n" + add_result[2] + add_result[1])
-            return False, "\n".join(receipt_parts)
-        patch_path = directory / ("patch_gen" + str(number) + ".diff")
-        check_result = _run_process(
-            ["git", "apply", "--check", str(patch_path)],
-            worktree,
-            config["timeouts"]["total_sec"],
-        )
-        _write_process_result(directory, "apply_check_gen" + str(number), check_result)
-        if check_result[0] != 0:
-            receipt_parts.append("git apply --check failed:\n" + check_result[2] + check_result[1])
-            return False, "\n".join(receipt_parts)
-        apply_result = _run_process(
-            ["git", "apply", str(patch_path)],
-            worktree,
-            config["timeouts"]["total_sec"],
-        )
-        _write_process_result(directory, "apply_gen" + str(number), apply_result)
-        if apply_result[0] != 0:
-            receipt_parts.append("git apply failed:\n" + apply_result[2] + apply_result[1])
-            return False, "\n".join(receipt_parts)
+        _write_process_result(directory, "worktree_add_gen" + str(number), added)
+        if added[0] != 0:
+            return False, "git worktree add failed:\n" + added[2] + added[1]
+        core = _load_phase1_core()
+        core.validate_and_apply_operations(worktree, generated["operations"])
+        canonical = core.generate_canonical_diff(worktree, generated["base_sha"])
+        _write_artifact(directory, "patch_gen" + str(number) + ".diff", canonical)
+        generated["sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         test_result = _run_process(test_argv, worktree, config["timeouts"]["total_sec"])
         _write_process_result(directory, "test_gen" + str(number), test_result)
         if test_result[0] != 0:
             receipt_parts.append(
-                "test command failed with exit code "
-                + str(test_result[0])
-                + ":\n"
-                + test_result[2]
-                + test_result[1]
+                "test command failed with exit code " + str(test_result[0]) + ":\n"
+                + test_result[2] + test_result[1]
             )
             return False, "\n".join(receipt_parts)
-        result_status = "SUCCESS"
-        return True, "Patch applied and the requested test command passed in an isolated worktree."
+        _write_artifact(directory, "verified.diff", canonical)
+        return True, "Edit operations validated and the requested test command passed in an isolated worktree."
     except RunnerError:
         raise
     except Exception as exc:
-        receipt_parts.append("isolated patch validation failed: " + redact(exc))
+        receipt_parts.append("isolated edit validation failed: " + redact(exc))
         return False, "\n".join(receipt_parts)
     finally:
         if worktree is not None and worktree.exists():
             removal = _run_process(
                 ["git", "worktree", "remove", "--force", str(worktree)],
-                repo,
-                config["timeouts"]["total_sec"],
+                repo, config["timeouts"]["total_sec"],
             )
             _write_process_result(directory, "worktree_remove_gen" + str(number), removal)
             if worktree.exists():
                 shutil.rmtree(str(worktree), ignore_errors=True)
         if worktree_parent is not None:
             shutil.rmtree(str(worktree_parent), ignore_errors=True)
+
+
+def _apply_and_test(directory, repo, base_ref, test_argv, config, generated):
+    return _verify_patch(directory, repo, base_ref, test_argv, config, generated)
 
 
 def _finish_patch_generation(directory, repo, config, args, state, original, test_argv,

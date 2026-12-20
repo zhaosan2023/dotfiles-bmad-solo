@@ -562,5 +562,108 @@ class ModelSuffixValidationTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "ARGUMENT_ERROR")
 
 
+class ProtocolErrorFailoverTests(unittest.TestCase):
+    def test_failover_on_truncated_sse_protocol_error(self):
+        primary = "https://primary.example/v1"
+        fallback = "https://fallback.example/v1"
+        model = "gpt-6.2-astra:academic"
+        messages = [{"role": "user", "content": "preserve this payload"}]
+        config = valid_config()
+        config["fallback_endpoints"] = [fallback]
+        protocol_error = runner.RunnerError(
+            "PROTOCOL_ERROR", "SSE stream ended without [DONE]"
+        )
+        protocol_error.retryable = True
+
+        with mock.patch.object(
+            runner,
+            "_call_chat_completion_once",
+            side_effect=[protocol_error, "fallback response"],
+        ) as call_once:
+            result = runner.call_chat_completion(primary, model, messages, config)
+
+        self.assertEqual(result, "fallback response")
+        self.assertEqual(
+            call_once.call_args_list,
+            [
+                mock.call(primary, model, messages, config, None),
+                mock.call(fallback, model, messages, config, None),
+            ],
+        )
+
+        single_config = valid_config()
+        with mock.patch.object(
+            runner, "_call_chat_completion_once", side_effect=protocol_error
+        ) as single_call:
+            with self.assertRaises(runner.RunnerError) as caught:
+                runner.call_chat_completion(primary, model, messages, single_config)
+
+        self.assertIs(caught.exception, protocol_error)
+        self.assertEqual(caught.exception.code, "PROTOCOL_ERROR")
+        single_call.assert_called_once_with(
+            primary, model, messages, single_config, None
+        )
+
+
+class PatchRepairJsonContractTests(unittest.TestCase):
+    def test_patch_messages_request_closed_json_not_unified_diff(self):
+        messages = runner._patch_messages("update file")
+        system_prompt = messages[0]["content"]
+
+        self.assertIn("summary", system_prompt)
+        self.assertIn("operations", system_prompt)
+        self.assertIn("MISSING_CONTEXT:", system_prompt)
+        self.assertNotIn("raw unified diff", system_prompt)
+
+    def test_generate_patch_rejects_raw_unified_diff_and_records_failure_receipt(self):
+        config = {
+            "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+            "limits": {"max_arbitration_bytes": 262144},
+        }
+        args = mock.Mock(control_plane_url=None, lock_file=None)
+        state = {
+            "generations": 0,
+            "max_generations": runner.MAX_GENERATIONS,
+            "model": "claude-opus-5.5",
+            "status": "INIT",
+        }
+        raw_diff = "--- a/foo.txt\n+++ b/foo.txt\n@@ -1 +1 @@\n-old\n+new\n"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(
+                runner, "call_chat_completion", return_value=raw_diff
+            ):
+                result = runner._generate_patch(
+                    Path(tmpdir), config, args, state, "update file"
+                )
+
+        self.assertEqual(result["kind"], "FAILURE")
+        self.assertEqual(state["status"], "INVALID_PATCH")
+        self.assertTrue(state.get("failure_receipt"))
+
+    def test_generate_patch_preserves_missing_context_protocol(self):
+        config = {
+            "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+            "limits": {"max_arbitration_bytes": 262144},
+        }
+        args = mock.Mock(control_plane_url=None, lock_file=None)
+        state = {
+            "generations": 0,
+            "max_generations": runner.MAX_GENERATIONS,
+            "model": "claude-opus-5.5",
+            "status": "INIT",
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(
+                runner, "call_chat_completion", return_value="MISSING_CONTEXT:\nfoo.py"
+            ):
+                result = runner._generate_patch(
+                    Path(tmpdir), config, args, state, "update file"
+                )
+
+        self.assertEqual(result["kind"], "MISSING_CONTEXT")
+
+
 if __name__ == "__main__":
     unittest.main()
